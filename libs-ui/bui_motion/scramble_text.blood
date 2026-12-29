@@ -1,0 +1,199 @@
+/// GSAP-style `ScrambleText` seeded glyph reveal and `TextPlugin` progressive replacement (`caps: []`).
+namespace bui_motion
+
+/// Character pool for `scramble_text` noise glyphs (`1` byte).
+@derive(Eq, Show, Copy)
+pub enum CharsetKind {
+    Upper
+    Lower
+    UpperAndLower
+    Hex
+    Binary
+    Symbols
+}
+
+/// Reveal sweep direction for `scramble_text` (`1` byte).
+@derive(Eq, Show, Copy)
+pub enum ScrambleDir {
+    LeftToRight
+    RightToLeft
+}
+
+/// Granularity for `text_plugin` progressive diff replacement (`1` byte).
+@derive(Eq, Show, Copy)
+pub enum TextDiffMode {
+    Chars
+    Words
+}
+
+/// Configuration for deterministic seeded `scramble_text` (`24` bytes).
+@derive(Eq, Show, Copy)
+pub struct ScrambleConfig {
+    pub charset: CharsetKind
+    pub dir: ScrambleDir
+    pub reveal_delay: f32
+    pub speed: f32
+    pub seed: u64
+}
+
+@derive(Copy)
+priv struct CharSpan {
+    start: u64
+    end: u64
+}
+
+priv fn charset_str(kind: CharsetKind) -> str {
+    match kind {
+        .Upper => "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        .Lower => "abcdefghijklmnopqrstuvwxyz"
+        .UpperAndLower => "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+        .Hex => "0123456789ABCDEF"
+        .Binary => "01"
+        .Symbols => "!@#$%&*+=-?/~^<>"
+    }
+}
+
+priv fn is_scramble_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn collect_char_spans(s: str) -> Vec<CharSpan> {
+    let spans: Vec<CharSpan> = []
+    let n = s.len()
+    let p: u64 = 0u64
+    while p < n {
+        let dec = std.text.decode_char(s, p)
+        let next = if dec.len == 0u64 { p + 1u64 } else { p + dec.len }
+        spans.push(CharSpan { start: p, end: next })
+        p = next
+    }
+    spans
+}
+
+priv fn split_words_simple(s: str) -> Vec<CharSpan> {
+    let words: Vec<CharSpan> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_scramble_space(s.byte(i)) {
+            i += 1u64
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && !is_scramble_space(s.byte(i)) {
+            i += 1u64
+        }
+        words.push(CharSpan { start, end: i })
+    }
+    words
+}
+
+/// Deterministically scrambles unrevealed glyphs of `target` at normalized `progress` in `[0.0, 1.0]`.
+/// Whitespace is preserved verbatim, and `progress >= 1.0` returns exact `target`.
+pub fn scramble_text(target: str, progress: f32, cfg: ScrambleConfig) -> str {
+    let p = std.f32.clamp(finite_or(progress, 1.0), 0.0, 1.0)
+    if p >= 1.0 || target.len() == 0u64 {
+        return target.clone()
+    }
+    let spans = collect_char_spans(target)
+    let count = spans.len()
+    let delay = std.f32.clamp(finite_or(cfg.reveal_delay, 0.0), 0.0, 0.95)
+    let reveal_t = if p <= delay {
+        0.0
+    } else {
+        std.f32.clamp((p - delay) / (1.0 - delay), 0.0, 1.0)
+    }
+    let revealed = (reveal_t * count.to_f32()).to_u64()
+    if revealed > count {
+        revealed = count
+    }
+
+    let pool = charset_str(cfg.charset)
+    let pool_len = pool.len()
+    let spd = std.f32.clamp(finite_or(cfg.speed, 1.0), 0.25, 1000.0)
+    let frame = (p * spd * 24.0).to_u64()
+    let frame_seed = Seed.new(cfg.seed).derive(frame)
+
+    let out = std.bytes.Bytes.with_capacity(target.len())
+    for i in 0..count {
+        let sp = spans[i]
+        let slice = target[sp.start..sp.end].clone()
+        let is_ws = sp.end - sp.start == 1u64 && is_scramble_space(target.byte(sp.start))
+        let is_revealed = match cfg.dir {
+            .LeftToRight => i < revealed
+            .RightToLeft => i >= count - revealed
+        }
+        if is_ws || is_revealed {
+            out.push_str(slice)
+        } else {
+            let rng = frame_seed.derive(i)
+            let ch_idx = rng.next_u64() % pool_len
+            out.push_byte(pool.byte(ch_idx))
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => target.clone() }
+}
+
+/// Progressively replaces `from` with `to` at `progress` in `[0.0, 1.0]` by characters or words.
+pub fn text_plugin(from: str, to: str, progress: f32, mode: TextDiffMode) -> str {
+    let p = std.f32.clamp(finite_or(progress, 1.0), 0.0, 1.0)
+    if p <= 0.0 {
+        return from.clone()
+    }
+    if p >= 1.0 {
+        return to.clone()
+    }
+    match mode {
+        .Chars => {
+            let fa = collect_char_spans(from)
+            let tb = collect_char_spans(to)
+            let na = fa.len()
+            let nb = tb.len()
+            let max_n = if na > nb { na } else { nb }
+            if max_n == 0u64 {
+                return ""
+            }
+            let k = (p * max_n.to_f32()).to_u64()
+            if k > max_n { k = max_n }
+            let out = std.bytes.Bytes.with_capacity(from.len() + to.len())
+            let take_to = if k < nb { k } else { nb }
+            for i in 0..take_to {
+                out.push_str(to[tb[i].start..tb[i].end].clone())
+            }
+            if k < na {
+                for i in k..na {
+                    out.push_str(from[fa[i].start..fa[i].end].clone())
+                }
+            }
+            out.to_str() catch { std.Malformed { .. } => to.clone() }
+        }
+        .Words => {
+            let wa = split_words_simple(from)
+            let wb = split_words_simple(to)
+            let na = wa.len()
+            let nb = wb.len()
+            let max_n = if na > nb { na } else { nb }
+            if max_n == 0u64 {
+                return ""
+            }
+            let k = (p * max_n.to_f32()).to_u64()
+            if k > max_n { k = max_n }
+            let out = std.bytes.Bytes.with_capacity(from.len() + to.len())
+            let wrote = false
+            let take_to = if k < nb { k } else { nb }
+            for i in 0..take_to {
+                if wrote { out.push_byte(32u8) }
+                out.push_str(to[wb[i].start..wb[i].end].clone())
+                wrote = true
+            }
+            if k < na {
+                for i in k..na {
+                    if wrote { out.push_byte(32u8) }
+                    out.push_str(from[wa[i].start..wa[i].end].clone())
+                    wrote = true
+                }
+            }
+            out.to_str() catch { std.Malformed { .. } => to.clone() }
+        }
+    }
+}

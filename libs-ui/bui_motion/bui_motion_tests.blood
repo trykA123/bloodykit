@@ -1,0 +1,1334 @@
+/// Comprehensive pure unit tests for `bui_motion`: frame-rate independence across 30/60/120/144 Hz,
+/// velocity continuity on retarget, settling/zero idle frames, NaN/stall clamping, Seed determinism,
+/// FLIP inverse border radius, flick/rubber-band projection, timelines, SDF/noise, toast stacks, and odometer wheels.
+namespace bui_motion
+
+priv const NS_PER_SEC: u64 = 1_000_000_000u64
+
+test "ClosedSpring is frame-rate independent across 30, 60, 120, and 144 Hz" {
+    let base: u64 = 10_000_000_000u64
+    let presets: [bui_tokens.SpringSpec; 4] = [
+        bui_tokens.SpringSpec.snappy()
+        bui_tokens.SpringSpec.smooth()
+        bui_tokens.SpringSpec.bouncy()
+        bui_tokens.SpringSpec.gentle()
+    ]
+    let hz_list: [u64; 4] = [30u64, 60u64, 120u64, 144u64]
+
+    for spec in presets {
+        let ref_spring = ClosedSpring.to_target(0.0, 240.0, spec, base, false)
+        // Evaluate at common timestamps reachable or closely matched via each refresh cadence.
+        for sample_ms in 1..=120u64 {
+            let t_ns = base + sample_ms * 10_000_000u64
+            let (ref_pos, ref_vel) = ref_spring.eval(t_ns)
+            for hz in hz_list {
+                let s = ClosedSpring.to_target(0.0, 240.0, spec, base, false)
+                let frame_ns = NS_PER_SEC / hz
+                let cur = base
+                while cur + frame_ns <= t_ns {
+                    cur += frame_ns
+                    let _ = s.eval(cur)
+                }
+                let (p, v) = s.eval(t_ns)
+                assert (p - ref_pos).abs() <= 0.05
+                assert (v - ref_vel).abs() <= 0.05
+            }
+        }
+    }
+}
+
+test "ClosedSpring covers underdamped, critically damped, and overdamped branches" {
+    let base: u64 = 1_000_000_000u64
+
+    // Underdamped (bouncy): overshoots target then settles cleanly.
+    let bouncy = ClosedSpring.to_target(0.0, 100.0, bui_tokens.SpringSpec.bouncy(), base, false)
+    let max_b: f32 = 0.0
+    for i in 1..=120u64 {
+        let (p, _) = bouncy.eval(base + i * 16_000_000u64)
+        if p > max_b {
+            max_b = p
+        }
+    }
+    assert max_b > 103.0
+    assert bouncy.is_settled(base + 3_000_000_000u64)
+    let (bp, bv) = bouncy.eval(base + 3_000_000_000u64)
+    assert bp == 100.0 && bv == 0.0
+
+    // Critically damped (smooth): monotonic with zero overshoot.
+    let smooth = ClosedSpring.to_target(0.0, 100.0, bui_tokens.SpringSpec.smooth(), base, false)
+    let prev_p: f32 = 0.0
+    for i in 1..=80u64 {
+        let (p, _) = smooth.eval(base + i * 16_000_000u64)
+        assert p >= prev_p - 0.0001
+        assert p <= 100.05
+        prev_p = p
+    }
+    assert smooth.is_settled(base + 2_000_000_000u64)
+
+    // Overdamped (zeta = 2.0): strictly monotonic, slower than critical, settles cleanly.
+    let over_spec = bui_tokens.SpringSpec.from_duration_bounce(0.35, -0.5)
+    assert (over_spec.damping_ratio - 2.0).abs() < 0.001
+    let over = ClosedSpring.to_target(0.0, 100.0, over_spec, base, false)
+    let prev_o: f32 = 0.0
+    for i in 1..=150u64 {
+        let (p, _) = over.eval(base + i * 16_000_000u64)
+        assert p >= prev_o - 0.0001
+        assert p <= 100.05
+        prev_o = p
+    }
+    assert over.is_settled(base + 3_000_000_000u64)
+
+    // Mechanical interop matches SpringSpec.leading().
+    let k: f32 = 620.0
+    let c = 2.0 * std.f32.sqrt(k)
+    let lead = spring_from_stiffness_damping(k, c, 1.0)
+    assert (lead.damping_ratio - 1.0).abs() < 0.0001
+    let resp = spring_from_response(0.5, 0.8)
+    assert (resp.damping_ratio - 0.8).abs() < 0.0001
+    assert (resp.stiffness - (std.f32.TAU / 0.5) * (std.f32.TAU / 0.5)).abs() < 0.01
+}
+
+test "ClosedSpring preserves exact position and velocity across mid-flight retarget and handles NaN/stall/reduced" {
+    let base: u64 = 2_000_000_000u64
+    let mid = base + 80_000_000u64
+    let s = ClosedSpring.to_target(0.0, 200.0, bui_tokens.SpringSpec.smooth(), base, false)
+    let (p_before, v_before) = s.eval_raw(mid)
+    assert p_before > 10.0 && p_before < 190.0
+    assert v_before > 50.0
+
+    s.retarget(40.0, mid, false)
+    let (p_after, v_after) = s.eval_raw(mid)
+    assert (p_after - p_before).abs() < 0.0001
+    assert (v_after - v_before).abs() < 0.0001
+
+    // Even immediately after retargeting back, momentum carries slightly forward before reversing.
+    let (p_next, _) = s.eval_raw(mid + 8_000_000u64)
+    assert p_next > p_after
+
+    // Switching spec mid-flight also preserves exact (pos, vel).
+    let t_swap = mid + 50_000_000u64
+    let (ps0, vs0) = s.eval_raw(t_swap)
+    s.with_spec(bui_tokens.SpringSpec.bouncy(), t_swap)
+    let (ps1, vs1) = s.eval_raw(t_swap)
+    assert (ps1 - ps0).abs() < 0.0001
+    assert (vs1 - vs0).abs() < 0.0001
+
+    // settle_if_done locks settled = true (zero idle frames).
+    assert s.settle_if_done(mid + 16_000_000u64)
+    assert !s.settle_if_done(base + 5_000_000_000u64)
+    assert s.settled
+
+    // Clock rollback returns initial state; huge stall snaps cleanly to target.
+    let s2 = ClosedSpring.to_target(10.0, 90.0, bui_tokens.SpringSpec.snappy(), base, false)
+    let (rb_p, rb_v) = s2.eval(base - 5_000_000u64)
+    assert rb_p == 10.0 && rb_v == 0.0
+    let (st_p, st_v) = s2.eval(base + 120_000_000_000u64)
+    assert st_p == 90.0 && st_v == 0.0
+
+    // NaN inputs fail safe to finite values.
+    let snan = ClosedSpring.to_target(std.f32.NAN, std.f32.INFINITY, bui_tokens.SpringSpec.smooth(), base, false)
+    let (np, nv) = snan.eval(base + 16_000_000u64)
+    assert np.is_finite() && nv.is_finite()
+
+    // Reduced motion jumps immediately and settles at 0 idle frames.
+    let sr = ClosedSpring.to_target(0.0, 120.0, bui_tokens.SpringSpec.bouncy(), base, true)
+    assert sr.is_settled(base)
+    let (rp, rv) = sr.eval(base)
+    assert rp == 120.0 && rv == 0.0
+    sr.retarget(20.0, base + 10_000_000u64, true)
+    assert sr.is_settled(base + 10_000_000u64)
+    let (rp2, rv2) = sr.eval(base + 10_000_000u64)
+    assert rp2 == 20.0 && rv2 == 0.0
+}
+
+test "Seed SplitMix64 is deterministic, bounded, and derives independent child streams" {
+    let a = Seed.new(0x1234_5678_9abc_def0u64)
+    let b = Seed.new(0x1234_5678_9abc_def0u64)
+    for _ in 0..16 {
+        let ua = a.next_u32()
+        let ub = b.next_u32()
+        assert ua == ub
+        let fa = a.next_f32_unit()
+        let fb = b.next_f32_unit()
+        assert fa == fb
+        assert fa >= 0.0 && fa < 1.0
+    }
+    let parent = Seed.new(42u64)
+    let c1 = parent.derive(1u64)
+    let c2 = parent.derive(2u64)
+    let c1_dup = parent.derive(1u64)
+    assert c1.state == c1_dup.state
+    assert c1.state != c2.state
+    assert parent.state == 42u64
+    let r = c1.next_f32_range(-10.0, 10.0)
+    assert r >= -10.0 && r < 10.0
+}
+
+test "damp_exp satisfies semigroup frame-rate independence and DampState settles cleanly" {
+    let tau: f32 = 0.08
+    let single = damp_exp(0.0, 100.0, 0.1, tau)
+    let stepped: f32 = 0.0
+    for _ in 0..10 {
+        stepped = damp_exp(stepped, 100.0, 0.01, tau)
+    }
+    assert (single - stepped).abs() < 0.001
+
+    assert damp_exp(10.0, 100.0, std.f32.NAN, tau) == 10.0
+    assert damp_exp(10.0, 100.0, 0.05, 0.0) == 100.0
+
+    let ds = DampState.at(0.0, 0.05)
+    ds.set_target(100.0, false)
+    let moving = true
+    let ticks: u64 = 0u64
+    while moving && ticks < 200u64 {
+        moving = ds.step(0.016, false)
+        ticks += 1u64
+    }
+    assert !moving
+    assert ds.value == 100.0
+
+    ds.set_target(25.0, true)
+    assert ds.value == 25.0
+    assert ds.is_settled()
+}
+
+test "FLIP delta and inverse scale correction preserve circular corners and child aspect" {
+    let first = Rect { x: 20.0, y: 40.0, w: 120.0, h: 60.0 }
+    let last = Rect { x: 100.0, y: 140.0, w: 360.0, h: 120.0 }
+    let d = flip_compute(first, last)
+    assert (d.dx - (-80.0)).abs() < 0.0001
+    assert (d.dy - (-100.0)).abs() < 0.0001
+    assert (d.sx - (1.0 / 3.0)).abs() < 0.0001
+    assert (d.sy - 0.5).abs() < 0.0001
+
+    let end = flip_interpolate(d, 1.0)
+    assert end.dx == 0.0 && end.dy == 0.0 && end.sx == 1.0 && end.sy == 1.0
+
+    let (rx, ry) = flip_border_radius(12.0, d.sx, d.sy)
+    assert (rx * d.sx - 12.0).abs() < 0.001
+    assert (ry * d.sy - 12.0).abs() < 0.001
+    assert (rx - 36.0).abs() < 0.01
+    assert (ry - 24.0).abs() < 0.01
+
+    let (bx, by) = flip_border_width(2.0, 0.5, 0.25)
+    assert (bx - 4.0).abs() < 0.001 && (by - 8.0).abs() < 0.001
+    let (cx, cy) = flip_child_inverse(0.5, 2.0)
+    assert (cx - 2.0).abs() < 0.001 && (cy - 0.5).abs() < 0.001
+    let sh = flip_shadow(4.0, 8.0, 16.0, 0.25, 1.0)
+    assert (sh.ox - 16.0).abs() < 0.01
+    assert (sh.oy - 8.0).abs() < 0.01
+    assert (sh.blur - 32.0).abs() < 0.01
+
+    // Zero scale guards fail safe to finite values.
+    let (zx, zy) = flip_border_radius(12.0, 0.0, std.f32.NAN)
+    assert zx.is_finite() && zy.is_finite()
+}
+
+test "project_decel, rubber_band, and nearest_snap match UIKit invariants" {
+    let p_disc = project_decel(0.0, 1000.0, DECEL_NORMAL)
+    let p_cont = project_decel_continuous(0.0, 1000.0, DECEL_NORMAL)
+    assert (p_disc - 499.0).abs() < 0.5
+    assert (p_disc - p_cont).abs() < 2.0
+
+    let rb_pos = rubber_band(100.0, 400.0, RUBBER_BAND_COEFF)
+    let rb_neg = rubber_band(-100.0, 400.0, RUBBER_BAND_COEFF)
+    assert rb_pos > 0.0 && rb_pos < 100.0
+    assert (rb_pos + rb_neg).abs() < 0.0001
+    let rb_huge = rubber_band(100_000.0, 400.0, RUBBER_BAND_COEFF)
+    assert rb_huge < 400.0 && rb_huge > 390.0
+
+    assert rubber_band_clamp(50.0, 0.0, 100.0, 400.0, RUBBER_BAND_COEFF) == 50.0
+    assert rubber_band_clamp(-40.0, 0.0, 100.0, 400.0, RUBBER_BAND_COEFF) < 0.0
+    assert rubber_band_clamp(140.0, 0.0, 100.0, 400.0, RUBBER_BAND_COEFF) > 100.0
+
+    let snaps: [f32; 3] = [0.0, 240.0, 480.0]
+    assert nearest_snap(210.0, snaps) == 240.0
+    assert nearest_snap(-50.0, snaps) == 0.0
+    assert project_snap(0.0, 1000.0, DECEL_NORMAL, snaps) == 480.0
+    let empty: Vec<f32> = []
+    assert nearest_snap(42.0, empty.view_of()) == 42.0
+}
+
+test "Timeline handles sequence, parallel, stagger, delay, keyframes, and reduced motion" {
+    let t0: u64 = 1_000_000_000u64
+    let tl = Timeline.new(t0)
+    let a = tl.sequence(100u64, 0.0, 1.0, .Linear)
+    tl.delay(50u64)
+    let b = tl.sequence(100u64, 10.0, 20.0, .Linear)
+    let c = tl.parallel(0u64, 200u64, 0.0, 100.0, .EaseOutStrong)
+    let st = tl.stagger(3u64, 45u64, 100u64, 0.0, 1.0, .Linear)
+    assert st.len() == 3u64
+    // total = 250 + 2*45 + 100 = 440 ms
+    assert tl.duration_ns() == 440_000_000u64
+    assert tl.is_active(t0, false)
+    assert !tl.is_active(t0 + 440_000_000u64, false)
+    assert !tl.is_active(t0, true)
+
+    assert (tl.sample(a, t0 + 50_000_000u64, false) - 0.5).abs() < 0.001
+    assert tl.sample(b, t0 + 120_000_000u64, false) == 10.0
+    assert (tl.sample(b, t0 + 200_000_000u64, false) - 15.0).abs() < 0.001
+    assert tl.sample(c, t0 + 100_000_000u64, false) > 70.0
+    assert tl.sample(st[0], t0 + 300_000_000u64, false) == 0.5
+    assert tl.sample(st[1], t0 + 300_000_000u64, false) < 0.1
+    assert tl.sample(b, t0, true) == 20.0
+
+    let vals: Vec<f32> = []
+    tl.sample_all(t0 + 500_000_000u64, false, mut vals)
+    assert vals.len() == 6u64
+    assert vals[0] == 1.0 && vals[1] == 20.0
+
+    let keys: [Keyframe; 3] = [
+        Keyframe { t_norm: 0.0, value: 0.0, ease: .Linear }
+        Keyframe { t_norm: 0.5, value: 100.0, ease: .Linear }
+        Keyframe { t_norm: 1.0, value: 50.0, ease: .Linear }
+    ]
+    assert (eval_keyframes(keys, 0.25) - 50.0).abs() < 0.001
+    assert (eval_keyframes(keys, 0.75) - 75.0).abs() < 0.001
+}
+
+test "SDF smooth minimums and deterministic 2D noise satisfy mathematical invariants" {
+    assert (sdf_round_box(0.0, 0.0, 10.0, 10.0, 2.0) - (-10.0)).abs() < 0.001
+    assert sdf_round_box(10.0, 0.0, 10.0, 10.0, 2.0).abs() < 0.001
+    assert (sdf_capsule(0.0, 0.0, -5.0, 0.0, 5.0, 0.0, 3.0) - (-3.0)).abs() < 0.001
+
+    let a: f32 = 4.0
+    let b: f32 = 5.0
+    let sp = sdf_smin_poly(a, b, 6.0)
+    let sc = sdf_smin_cubic(a, b, 6.0)
+    let se1 = sdf_smin_exp(a, b, 1.0)
+    let se2 = sdf_smin_exp(b, a, 1.0)
+    assert sp < a && sc < a && se1 < a
+    assert (se1 - se2).abs() < 0.0001
+    assert sdf_smin_poly(a, b, 0.0) == a
+    assert sdf_smin_exp(a, b, 0.0) == a
+
+    // Deterministic noise bounded in [0, 1].
+    let n1 = noise_value_2d(3.25, -7.5, 99u32)
+    let n2 = noise_value_2d(3.25, -7.5, 99u32)
+    assert n1 == n2 && n1 >= 0.0 && n1 <= 1.0
+    let f1 = noise_fbm_2d(1.7, 2.3, 4u32, 2.0, 0.5, 7u32)
+    let f2 = noise_fbm_2d(1.7, 2.3, 4u32, 2.0, 0.5, 7u32)
+    assert f1 == f2 && f1 >= 0.0 && f1 <= 1.0
+    let f_huge = noise_value_2d(1e20, -1e20, 7u32)
+    assert f_huge.is_finite() && f_huge >= 0.0 && f_huge <= 1.0
+}
+
+test "Sonner toast stack layout, sheet scale-behind, and odometer wheel wrapping are exact" {
+    let heights: [f32; 4] = [60.0, 80.0, 50.0, 70.0]
+    let collapsed: Vec<ToastPose> = []
+    toast_stack_layout(heights, false, .Bottom, mut collapsed)
+    assert collapsed.len() == 4u64
+    assert collapsed[0].scale == 1.0 && collapsed[0].y_offset == 0.0 && collapsed[0].visible
+    assert (collapsed[1].scale - 0.95).abs() < 0.0001 && collapsed[1].y_offset == -14.0
+    assert (collapsed[2].scale - 0.90).abs() < 0.0001 && collapsed[2].y_offset == -28.0
+    assert collapsed[2].height == 60.0
+    assert !collapsed[3].visible && collapsed[3].alpha == 0.0
+
+    let expanded: Vec<ToastPose> = []
+    toast_stack_layout(heights, true, .Bottom, mut expanded)
+    assert expanded[0].y_offset == 0.0 && expanded[0].scale == 1.0
+    assert (expanded[1].y_offset - (-74.0)).abs() < 0.001
+    assert (expanded[2].y_offset - (-168.0)).abs() < 0.001
+    assert expanded[2].height == 50.0 && expanded[3].visible
+
+    let top_exp: Vec<ToastPose> = []
+    toast_stack_layout(heights, true, .Top, mut top_exp)
+    assert (top_exp[1].y_offset - 74.0).abs() < 0.001
+
+    let (sc0, r0) = sheet_scale_behind(0.0)
+    let (sc1, r1) = sheet_scale_behind(1.0)
+    assert sc0 == 1.0 && r0 == 0.0
+    assert (sc1 - 0.96).abs() < 0.0001 && (r1 - 12.0).abs() < 0.0001
+
+    let w = wheel_sample(9.5, 40.0)
+    assert w.lo == 9u8 && w.hi == 0u8
+    assert (w.frac - 0.5).abs() < 0.0001
+    assert (w.y_lo - (-20.0)).abs() < 0.001
+    assert (w.y_hi - 20.0).abs() < 0.001
+    let wn = wheel_sample(-0.25, 40.0)
+    assert wn.lo == 9u8 && wn.hi == 0u8 && (wn.frac - 0.75).abs() < 0.0001
+
+    assert wheel_alpha_mask(0.0, 40.0, 0.2) == 0.0
+    assert wheel_alpha_mask(20.0, 40.0, 0.2) == 1.0
+    assert wheel_alpha_mask(40.0, 40.0, 0.2) == 0.0
+
+    assert (odometer_phase_step(9.0, 1u8, 1, 0.5) - 10.0).abs() < 0.001
+    assert (odometer_phase_step(1.0, 9u8, -1, 0.5) - 0.0).abs() < 0.001
+    assert (odometer_phase_step(9.0, 1u8, 0, 1.0) - 11.0).abs() < 0.001
+
+    let digits: Vec<u8> = []
+    odometer_digits_u64(0u64, mut digits)
+    assert digits.len() == 1u64 && digits[0] == 0u8
+    odometer_digits_u64(40729u64, mut digits)
+    assert digits.len() == 5u64
+    assert digits[0] == 4u8 && digits[1] == 0u8 && digits[2] == 7u8 && digits[3] == 2u8 && digits[4] == 9u8
+}
+
+test "Spring2D, magnetic_pull, and TiltSpring are frame-rate independent and interruptible" {
+    let base: u64 = 5_000_000_000u64
+    let s2 = Spring2D.to_target(0.0, 10.0, 100.0, -50.0, bui_tokens.SpringSpec.smooth(), base, false)
+    let mid = base + 80_000_000u64
+    let (p0, v0) = s2.eval_pos_vel(mid)
+    assert p0.x > 0.0 && p0.y < 10.0
+    s2.retarget(20.0, 40.0, mid, false)
+    let (p1, v1) = s2.eval_pos_vel(mid)
+    assert (p1.x - p0.x).abs() < 0.0001 && (p1.y - p0.y).abs() < 0.0001
+    assert (v1.x - v0.x).abs() < 0.0001 && (v1.y - v0.y).abs() < 0.0001
+    assert !s2.is_settled(mid)
+    assert s2.is_settled(base + 3_000_000_000u64)
+
+    // Magnetic pull vanishes at/outside radius and pulls inward within halo.
+    let (mx_in, my_in) = magnetic_pull(30.0, 40.0, 100.0, 0.35)
+    assert mx_in > 0.0 && my_in > 0.0 && mx_in < 30.0 && my_in < 40.0
+    let (mx_out, my_out) = magnetic_pull(80.0, 80.0, 100.0, 0.35)
+    assert mx_out == 0.0 && my_out == 0.0
+    let (mx_zero, my_zero) = magnetic_pull(0.0, 0.0, 100.0, 0.35)
+    assert mx_zero == 0.0 && my_zero == 0.0
+
+    // Tilt clamps to max_deg and settles cleanly to flat.
+    let (rx, ry) = tilt_angles(2.0, -1.0, 12.0)
+    assert (rx - 12.0).abs() < 0.0001 && (ry - 12.0).abs() < 0.0001
+    let ts = TiltSpring.new(10.0, bui_tokens.SpringSpec.snappy(), base)
+    ts.set_pointer(0.5, -0.5, base, false)
+    let (trx, try_) = ts.eval(base + 1_000_000_000u64)
+    assert (trx - 5.0).abs() < 0.05 && (try_ - 5.0).abs() < 0.05
+    ts.reset(base + 1_000_000_000u64, true)
+    assert ts.is_settled(base + 1_000_000_000u64)
+    let (zr, zy) = ts.eval(base + 1_000_000_000u64)
+    assert zr == 0.0 && zy == 0.0
+}
+
+test "morph_text diffs deterministically, converges at t=0 and t=1, and finds numeric runs" {
+    let ops = morph_diff("Run checks", "Running 8 stages")
+    let keep_count: u64 = 0u64
+    let exit_count: u64 = 0u64
+    let enter_count: u64 = 0u64
+    for op in ops.view_of() {
+        match op {
+            .Keep { .. } => keep_count += 1u64
+            .Exit { .. } => exit_count += 1u64
+            .Enter { .. } => enter_count += 1u64
+        }
+    }
+    assert keep_count >= 4u64
+    // Keep + Exit equals len("Run checks") = 10; Keep + Enter equals len("Running 8 stages") = 16
+    assert keep_count + exit_count == 10u64
+    assert keep_count + enter_count == 16u64
+
+    // Exact convergence at t=0 and t=1
+    let kp0 = morph_glyph_pose(.Keep { from_idx: 0u32, to_idx: 0u32 }, 10.0, 50.0, 0.0, 8.0)
+    let kp1 = morph_glyph_pose(.Keep { from_idx: 0u32, to_idx: 0u32 }, 10.0, 50.0, 1.0, 8.0)
+    assert kp0.x == 10.0 && kp0.opacity == 1.0
+    assert kp1.x == 50.0 && kp1.opacity == 1.0
+    let ex0 = morph_glyph_pose(.Exit { from_idx: 0u32 }, 12.0, 0.0, 0.0, 8.0)
+    let ex1 = morph_glyph_pose(.Exit { from_idx: 0u32 }, 12.0, 0.0, 1.0, 8.0)
+    assert ex0.opacity == 1.0 && ex0.x == 12.0
+    assert ex1.opacity == 0.0 && ex1.y_offset == -8.0
+    let en0 = morph_glyph_pose(.Enter { to_idx: 0u32 }, 0.0, 24.0, 0.0, 8.0)
+    let en1 = morph_glyph_pose(.Enter { to_idx: 0u32 }, 0.0, 24.0, 1.0, 8.0)
+    assert en0.opacity == 0.0 && en0.y_offset == 8.0
+    assert en1.opacity == 1.0 && en1.x == 24.0 && en1.y_offset == 0.0
+
+    let runs = find_numeric_runs("8 of 142 passed (retry 99)")
+    assert runs.len() == 3u64
+    assert runs[0].value == 8u64 && runs[0].start == 0u32 && runs[0].end == 1u32
+    assert runs[1].value == 142u64
+    assert runs[2].value == 99u64
+}
+
+test "path_motion LUT is monotonic, unit-tangent, accurate, and computes dash/morph/text poses" {
+    // Straight horizontal cubic has exact length 100 and tangent (1, 0).
+    let line = CubicBezier2D {
+        p0: Point2 { x: 0.0, y: 0.0 }
+        p1: Point2 { x: 33.0, y: 0.0 }
+        p2: Point2 { x: 66.0, y: 0.0 }
+        p3: Point2 { x: 100.0, y: 0.0 }
+    }
+    let lut_line = build_cubic_lut(line, 64u32)
+    assert (lut_line.total_length() - 100.0).abs() < 0.001
+    let (lx, ly, ltx, lty) = lut_line.eval_at_distance(50.0)
+    assert (lx - 50.0).abs() < 0.05 && ly.abs() < 0.001
+    assert (ltx - 1.0).abs() < 0.001 && lty.abs() < 0.001
+    let (gx, gy, ang) = text_on_path_pose(lut_line, 50.0, 6.0)
+    assert (gx - 50.0).abs() < 0.05 && (gy - 6.0).abs() < 0.001 && ang.abs() < 0.001
+
+    // Curved S-shape: strictly monotonic s and unit-length tangents.
+    let curve = CubicBezier2D {
+        p0: Point2 { x: 0.0, y: 60.0 }
+        p1: Point2 { x: 80.0, y: 0.0 }
+        p2: Point2 { x: 160.0, y: 120.0 }
+        p3: Point2 { x: 240.0, y: 60.0 }
+    }
+    let lut = build_cubic_lut(curve, 64u32)
+    assert lut.total_length() > 240.0
+    let prev_s: f32 = -1.0
+    for s in lut.samples.view_of() {
+        assert s.s >= prev_s
+        let t_norm = std.f32.hypot(s.tx, s.ty)
+        assert (t_norm - 1.0).abs() < 0.001
+        prev_s = s.s
+    }
+
+    let (dlen, doff) = stroke_dash(200.0, 0.25)
+    assert dlen == 200.0 && (doff - 150.0).abs() < 0.001
+
+    let ca: [Point2; 2] = [Point2 { x: 0.0, y: 0.0 }, Point2 { x: 10.0, y: 20.0 }]
+    let cb: [Point2; 2] = [Point2 { x: 100.0, y: 50.0 }, Point2 { x: 30.0, y: 60.0 }]
+    let out: Vec<Point2> = []
+    morph_contour(ca, cb, 0.5, mut out)
+    assert out.len() == 2u64
+    assert (out[0].x - 50.0).abs() < 0.001 && (out[0].y - 25.0).abs() < 0.001
+    assert (out[1].x - 20.0).abs() < 0.001 && (out[1].y - 40.0).abs() < 0.001
+}
+
+test "scroll_track handles progress, pin, parallax, one-shot RevealLatch, and SwipeDismiss" {
+    assert scroll_progress(50.0, 100.0, 300.0) == 0.0
+    assert (scroll_progress(200.0, 100.0, 300.0) - 0.5).abs() < 0.001
+    assert scroll_progress(500.0, 100.0, 300.0) == 1.0
+    assert scroll_progress(100.0, 200.0, 200.0) == 0.0
+    assert scroll_progress(200.0, 200.0, 200.0) == 1.0
+
+    assert pinned_offset(50.0, 100.0, 300.0) == 0.0
+    assert (pinned_offset(180.0, 100.0, 300.0) - 80.0).abs() < 0.001
+    assert (pinned_offset(400.0, 100.0, 300.0) - 200.0).abs() < 0.001
+
+    assert parallax_offset(0.5, 0.4, 200.0) == 0.0
+    assert (parallax_offset(1.0, 0.4, 200.0) - 40.0).abs() < 0.001
+    assert (parallax_offset(0.0, 0.4, 200.0) - (-40.0)).abs() < 0.001
+
+    let latch = RevealLatch.new(0.2)
+    let t0: u64 = 1_000_000_000u64
+    assert !latch.update(0.1, t0)
+    assert latch.progress(t0, 200u64, false) == 0.0
+    assert latch.update(0.25, t0)
+    // Never re-triggers even after leaving and re-entering viewport.
+    assert !latch.update(0.0, t0 + 10_000_000u64)
+    assert !latch.update(0.9, t0 + 20_000_000u64)
+    assert latch.progress(t0, 200u64, true) == 1.0
+    assert latch.progress(t0 + 250_000_000u64, 200u64, false) == 1.0
+
+    // SwipeDismiss cancels small slow drags and commits large or flicked drags.
+    let sw = SwipeDismiss.new(100.0, 400.0, bui_tokens.SpringSpec.snappy(), t0)
+    sw.begin(t0)
+    sw.drag(40.0, 100.0, t0 + 16_000_000u64)
+    assert sw.outcome(t0 + 16_000_000u64) == .Dragging
+    assert !sw.release(40.0, 100.0, t0 + 32_000_000u64, false)
+    assert sw.outcome(t0 + 48_000_000u64) == .Returning
+    assert (sw.eval(t0 + 2_000_000_000u64)).abs() < 0.05
+
+    sw.begin(t0 + 3_000_000_000u64)
+    assert sw.release(30.0, 1500.0, t0 + 3_016_000_000u64, false)
+    assert sw.outcome(t0 + 3_016_000_000u64) == .Dismissed
+    assert (sw.eval(t0 + 5_000_000_000u64) - 400.0).abs() < 0.05
+    sw.reset(t0 + 6_000_000_000u64)
+    assert sw.outcome(t0 + 6_000_000_000u64) == .Idle
+    assert !sw.is_active(t0 + 6_000_000_000u64)
+}
+
+test "transitions handle accordion, shared element, circular reveal corner coverage, and reduced motion" {
+    let t0: u64 = 1_000_000_000u64
+    let acc = AccordionState.new(40.0, 240.0, bui_tokens.SpringSpec.smooth(), t0)
+    let (h0, op0, anim0) = acc.eval(t0)
+    assert h0 == 40.0 && op0 == 0.0 && !anim0
+    acc.set_open(.Open, t0, false)
+    let (hm, opm, animm) = acc.eval(t0 + 100_000_000u64)
+    assert hm > 40.0 && hm < 240.0 && opm > 0.0 && opm < 1.0 && animm
+    acc.set_content_height(300.0, t0 + 100_000_000u64, true)
+    let (hf, opf, animf) = acc.eval(t0 + 100_000_000u64)
+    assert hf == 300.0 && opf == 1.0 && !animf
+
+    let se0 = shared_element_pose(
+        Rect { x: 0.0, y: 0.0, w: 100.0, h: 50.0 }
+        Rect { x: 100.0, y: 100.0, w: 200.0, h: 100.0 }
+        16.0
+        0.0
+        false
+    )
+    assert (se0.sx - 0.5).abs() < 0.001 && (se0.rx - 32.0).abs() < 0.01 && se0.alpha == 0.0
+    let se_red = shared_element_pose(
+        Rect { x: 0.0, y: 0.0, w: 100.0, h: 50.0 }
+        Rect { x: 100.0, y: 100.0, w: 200.0, h: 100.0 }
+        16.0
+        0.2
+        true
+    )
+    assert se_red.dx == 0.0 && se_red.sx == 1.0 && se_red.rx == 16.0 && se_red.alpha == 1.0
+
+    // Corner-origin reveal covers exact diagonal sqrt(w^2 + h^2).
+    let r_full = circular_reveal_radius(0.0, 0.0, 300.0, 400.0, 1.0, .ThemeReveal)
+    assert (r_full - 500.0).abs() < 0.01
+    let r_mid = circular_reveal_radius(150.0, 200.0, 300.0, 400.0, 1.0, .Linear)
+    assert (r_mid - 250.0).abs() < 0.01
+    assert circular_reveal_radius(0.0, 0.0, 300.0, 400.0, 0.0, .ThemeReveal) == 0.0
+
+    // Reduced motion automatically downgrades all transition kinds to Crossfade.
+    assert PageTransitionKind.Wipe.effective(true) == .Crossfade
+    assert PageTransitionKind.Zoom.effective(true) == .Crossfade
+    assert PageTransitionKind.IrisReveal.effective(true) == .Crossfade
+    assert PageTransitionKind.Wipe.effective(false) == .Wipe
+    let zp = page_transition_pose(.Zoom, 0.5, false)
+    assert zp.in_scale < 1.0 && zp.out_scale > 1.0
+    let zred = page_transition_pose(.Zoom, 0.2, true)
+    assert zred.in_scale == 1.0 && zred.out_scale == 1.0 && zred.in_alpha == 1.0
+}
+
+test "Timeline GSAP extensions: labels, relative offsets, seek, reverse, time_scale, and repeat+yoyo" {
+    let t0: u64 = 1_000_000_000u64
+    let tl = Timeline.new(t0)
+    let tr0 = tl.sequence(200u64, 0.0, 100.0, .Linear)
+    tl.add_label("mid")
+    let tr1 = tl.at_pos(.RelEndMinus { ms: 50u64 }, 100u64, 0.0, 50.0, .Linear)
+    let tr2 = tl.at_pos(.PrevStart, 100u64, 10.0, 20.0, .Linear)
+    let tr3 = tl.at_label("mid", -50, 100u64, 0.0, 10.0, .Linear)
+    assert tl.label_offset_ns("mid") == .Some(200_000_000u64)
+    assert tl.label_offset_ns("missing") == .None
+    assert tl.duration_ns() == 250_000_000u64
+    let _ = tr1
+    let _ = tr2
+    let _ = tr3
+
+    // Reverse mirrors progress.
+    tl.reverse()
+    assert (tl.sample_playhead(tr0, t0, false) - 100.0).abs() < 0.01
+    tl.reverse()
+    // 2x time scale completes 250ms in 125ms real time.
+    tl.set_time_scale(2.0)
+    assert (tl.sample_playhead(tr0, t0 + 50_000_000u64, false) - 50.0).abs() < 0.5
+    // Seek jumps cleanly.
+    tl.set_time_scale(1.0)
+    tl.seek(100_000_000u64)
+    assert (tl.sample_playhead(tr0, t0, false) - 50.0).abs() < 0.5
+    // Repeat + Yoyo folds second cycle back to 0.
+    tl.seek(0u64)
+    tl.set_repeat(1u32, .Yoyo)
+    assert tl.is_playing(t0 + 400_000_000u64, false)
+    assert !tl.is_playing(t0 + 510_000_000u64, false)
+    assert tl.effective_offset_ns(t0 + 510_000_000u64) == 0u64
+}
+
+test "stagger_grid computes deterministic delays for Start, End, Center, Edges, Index, and Random" {
+    let base_cfg = GridStaggerConfig {
+        rows: 5u32
+        cols: 5u32
+        step_ms: 40.0
+        from: .Center
+        axis: .Both
+        ease: .Linear
+    }
+    let d_center = grid_stagger_delay_ms(base_cfg, 2u32, 2u32)
+    let d_corner = grid_stagger_delay_ms(base_cfg, 0u32, 0u32)
+    assert d_center == 0.0 && d_corner > 100.0
+
+    let edges_cfg = GridStaggerConfig { rows: 5u32, cols: 5u32, step_ms: 40.0, from: .Edges, axis: .Both, ease: .Linear }
+    assert grid_stagger_delay_ms(edges_cfg, 0u32, 2u32) == 0.0
+    assert grid_stagger_delay_ms(edges_cfg, 2u32, 2u32) > 40.0
+
+    let idx_cfg = GridStaggerConfig { rows: 3u32, cols: 3u32, step_ms: 30.0, from: .Index { idx: 4u32 }, axis: .X, ease: .Linear }
+    assert grid_stagger_delay_ms(idx_cfg, 1u32, 1u32) == 0.0
+    assert grid_stagger_delay_ms(idx_cfg, 0u32, 1u32) == 0.0
+
+    let rnd_cfg = GridStaggerConfig { rows: 3u32, cols: 3u32, step_ms: 30.0, from: .Random { seed: 77u64 }, axis: .Both, ease: .Linear }
+    let out1: Vec<f32> = []
+    let out2: Vec<f32> = []
+    grid_stagger_delays(rnd_cfg, mut out1)
+    grid_stagger_delays(rnd_cfg, mut out2)
+    assert out1.len() == 9u64
+    for i in 0..out1.len() {
+        assert out1[i] == out2[i]
+    }
+    assert grid_stagger_total_ms(base_cfg) > 100.0
+}
+
+test "custom_ease wiggle anchors endpoints and bounce preserves volume during squash" {
+    assert custom_wiggle(0.0, 4u32, .EaseOut, 1u64) == 0.0
+    assert custom_wiggle(1.0, 4u32, .EaseOut, 1u64) == 0.0
+    let w_mid = custom_wiggle(0.1, 4u32, .Anticipate, 1u64)
+    assert w_mid < 0.0
+    let w_rnd_a = custom_wiggle(0.35, 5u32, .Random, 99u64)
+    let w_rnd_b = custom_wiggle(0.35, 5u32, .Random, 99u64)
+    assert w_rnd_a == w_rnd_b && w_rnd_a.abs() <= 1.0
+
+    let b0 = custom_bounce(0.0, 0.75, 0.3)
+    let b_hit = custom_bounce(0.40, 0.75, 0.3)
+    let b_end = custom_bounce(1.0, 0.75, 0.3)
+    assert b0.y == 0.0 && b_end.y == 1.0 && b_end.scale_x == 1.0 && b_end.scale_y == 1.0
+    assert (b_hit.y - 1.0).abs() < 0.001
+    assert b_hit.scale_y < 0.8 && b_hit.scale_x > 1.2
+    assert (b_hit.scale_x * b_hit.scale_y - 1.0).abs() < 0.001
+}
+
+test "split_text tokenizes lines, words, and chars with staggered line-mask reveal" {
+    let lines = split_text_tokens("Pure Blood motion engine", .Lines, 12u32)
+    assert lines.len() >= 2u64
+    let words = split_text_tokens("One two three", .Words, 40u32)
+    assert words.len() == 3u64 && words[0].text == "One" && words[2].text == "three"
+    let chars = split_text_tokens("Hi!", .Chars, 40u32)
+    assert chars.len() == 3u64 && chars[2].text == "!"
+
+    let p_pre = split_mask_pose(1u32, 45.0, 200.0, 20.0, false)
+    let p_done = split_mask_pose(1u32, 45.0, 200.0, 300.0, false)
+    let p_red = split_mask_pose(2u32, 45.0, 200.0, 0.0, true)
+    assert p_pre.opacity == 0.0 && p_pre.y_offset_pct == 100.0
+    assert p_done.opacity == 1.0 && p_done.y_offset_pct == 0.0
+    assert p_red.opacity == 1.0 && p_red.clip_bottom_pct == 0.0
+}
+
+test "morph_svg resamples mismatched closed contours and solves optimal shape_index rotation" {
+    let tri: [Point2; 3] = [
+        Point2 { x: 0.0, y: -50.0 }
+        Point2 { x: 50.0, y: 50.0 }
+        Point2 { x: -50.0, y: 50.0 }
+    ]
+    let sq_rot: [Point2; 4] = [
+        Point2 { x: 50.0, y: 50.0 }
+        Point2 { x: -50.0, y: 50.0 }
+        Point2 { x: -50.0, y: -50.0 }
+        Point2 { x: 50.0, y: -50.0 }
+    ]
+    let ra: Vec<Point2> = []
+    let rb: Vec<Point2> = []
+    let shift = align_closed_contours(tri, sq_rot, 16u32, mut ra, mut rb)
+    assert ra.len() == 16u64 && rb.len() == 16u64
+    // Shifted square aligns top edge closer than naive index 0.
+    assert shift > 0u32
+    assert contour_perimeter(tri) > 280.0
+}
+
+test "scroll_trigger handles scrub, pin modes, snap, and toggle_actions" {
+    let st = ScrollTriggerState.new(0.08)
+    let acts = TriggerActions.standard()
+    assert st.update(50.0, 100.0, 300.0, 0.016, acts, false) == .None
+    assert st.pin_mode == .Unpinned
+    assert st.update(160.0, 100.0, 300.0, 0.016, acts, false) == .Play
+    assert st.pin_mode == .Pinned && st.playing && !st.reversed
+    assert st.scrub_progress < st.raw_progress && st.scrub_progress > 0.0
+    assert (st.pin_offset_px - 60.0).abs() < 0.001
+    let snaps: [f32; 3] = [0.0, 0.5, 1.0]
+    assert st.snap_target(snaps) == 0.5
+    let _ = st.update(350.0, 100.0, 300.0, 0.016, acts, true)
+    assert st.pin_mode == .PastEnd && st.scrub_progress == 1.0
+    let _ = st.update(200.0, 100.0, 300.0, 0.016, acts, true)
+    assert st.update(50.0, 100.0, 300.0, 0.016, acts, true) == .Reverse
+    assert st.reversed
+}
+
+test "draggable throws collide elastically, normalize observer deltas, and QuickTo settles" {
+    let bounds = Bounds2D { min_x: 0.0, min_y: 0.0, max_x: 100.0, max_y: 100.0 }
+    let ts = ThrowState { x: 95.0, y: 50.0, vx: 600.0, vy: 0.0, friction: 2.0, bounce: 0.6 }
+    assert throw_step(mut ts, bounds, 0.02, .Elastic)
+    assert ts.x == 100.0 && ts.vx < 0.0
+    let ticks: u32 = 0u32
+    while throw_step(mut ts, bounds, 0.016, .Elastic) && ticks < 400u32 {
+        ticks += 1u32
+    }
+    assert ts.vx == 0.0 && ts.vy == 0.0
+
+    let (wx, wy) = normalize_observer(ObserverEvent { source: .Wheel, dx: 0.0, dy: 100.0, scale: 1.0 })
+    assert wx == 0.0 && (wy - (-60.0)).abs() < 0.001
+
+    let t0: u64 = 1_000_000_000u64
+    let q = QuickTo.at(0.0, 0.0, bui_tokens.SpringSpec.snappy(), t0)
+    q.to(120.0, 80.0, t0, false)
+    assert q.settle_if_done(t0 + 16_000_000u64)
+    assert !q.settle_if_done(t0 + 2_000_000_000u64)
+    let (qx, qy) = q.eval(t0 + 2_000_000_000u64)
+    assert qx == 120.0 && qy == 80.0
+}
+
+test "reactive transforms, velocity tracker, reorder solver, and AnimatePresence work cleanly" {
+    assert (transform_range(50.0, 0.0, 100.0, 10.0, 30.0, .Clamp) - 20.0).abs() < 0.001
+    assert transform_range(150.0, 0.0, 100.0, 10.0, 30.0, .Clamp) == 30.0
+    assert (transform_range(150.0, 0.0, 100.0, 10.0, 30.0, .Extend) - 40.0).abs() < 0.001
+
+    let xs: [f32; 3] = [0.0, 0.5, 1.0]
+    let ys: [f32; 3] = [0.0, 100.0, 50.0]
+    assert (transform_piecewise(0.25, xs, ys, .Clamp) - 50.0).abs() < 0.001
+    assert (transform_piecewise(0.75, xs, ys, .Clamp) - 75.0).abs() < 0.001
+
+    let vt = VelocityTracker.new(0.05)
+    assert vt.sample(0.0, 0.016) == 0.0
+    let sv = vt.sample(20.0, 0.02)
+    assert sv > 50.0
+    assert velocity_skew_deg(sv, 0.05, 12.0).abs() <= 12.0
+    assert velocity_scale(sv, 0.001, 0.12) >= 1.0 && velocity_scale(sv, 0.001, 0.12) <= 1.12
+
+    let hs: [f32; 4] = [40.0, 40.0, 40.0, 40.0]
+    assert solve_reorder_index(10.0, hs, 8.0, 0u32) == 0u32
+    assert solve_reorder_index(110.0, hs, 8.0, 0u32) == 2u32
+    assert solve_reorder_index(120.0, hs, 8.0, 0u32) == 3u32
+    let offs: Vec<f32> = []
+    reorder_offsets(hs, 8.0, 0u32, 2u32, mut offs)
+    assert offs[0] == 0.0 && offs[1] == -48.0 && offs[2] == -48.0 && offs[3] == 0.0
+
+    let t0: u64 = 1_000_000_000u64
+    let ps = PresenceState.new(100u64, 150u64, t0)
+    assert ps.phase == .Entering && ps.is_mounted()
+    assert ps.advance(t0 + 120_000_000u64, false) == .Present
+    assert ps.opacity(t0 + 120_000_000u64, false) == 1.0
+    ps.request_exit(t0 + 200_000_000u64, false)
+    assert ps.phase == .Exiting && ps.is_mounted()
+    assert ps.opacity(t0 + 275_000_000u64, false) < 0.9
+    // Interruptible re-enter mid-exit keeps item mounted!
+    ps.request_enter(t0 + 275_000_000u64, false)
+    assert ps.phase == .Entering && ps.is_mounted()
+    // Reduced motion exits straight to Removed.
+    ps.request_exit(t0 + 300_000_000u64, true)
+    assert ps.phase == .Removed && !ps.is_mounted()
+}
+
+
+test "MotionEngine handles to, from, from_to, set, overwrite modes, time_scale, pause, and zero idle frames" {
+    let eng = MotionEngine.new()
+    let card = TargetId.new(1u64)
+    let x_prop = PropKey.new(10u32)
+    let y_prop = PropKey.new(11u32)
+
+    // Idle engine strictly returns false (0 FPS at rest).
+    assert !eng.step(16_000_000u64)
+    assert eng.active_count() == 0u64
+
+    eng.set(card, x_prop, 10.0)
+    assert eng.read_prop(card, x_prop) == 10.0
+
+    // to() with delay stays Pending until delay elapses, then captures start_val.
+    let tw1 = eng.to(card, x_prop, 110.0, 200u64, 50u64, .Linear, .Auto)
+    assert eng.tween_status(tw1) == .Some(.Pending)
+    assert eng.step(40_000_000u64)
+    assert eng.read_prop(card, x_prop) == 10.0
+    assert eng.step(110_000_000u64)
+    assert eng.tween_status(tw1) == .Some(.Active)
+    assert (eng.read_prop(card, x_prop) - 60.0).abs() < 0.01
+
+    // OverwriteMode.Auto kills and compacts only matching (target, prop), leaving y_prop tween alive.
+    let tw_y = eng.from_to(card, y_prop, 0.0, 100.0, 200u64, 0u64, .Linear, .None)
+    assert eng.read_prop(card, y_prop) == 0.0
+    let tw2 = eng.to(card, x_prop, 200.0, 100u64, 0u64, .Linear, .Auto)
+    assert eng.tween_status(tw1) == .None
+    assert eng.tween_status(tw_y) == .Some(.Active)
+    assert eng.tweens.len() == 2u64
+
+    // Pause freezes engine and returns false.
+    eng.pause_all()
+    assert !eng.step(50_000_000u64)
+    assert (eng.read_prop(card, x_prop) - 60.0).abs() < 0.01
+    eng.resume_all()
+
+    // 2x time_scale finishes 100ms tween in 50ms and compacts it out of e.tweens.
+    eng.set_time_scale(2.0)
+    assert eng.step(50_000_000u64)
+    assert eng.tween_status(tw2) == .None
+    assert eng.tweens.len() == 1u64
+    assert eng.read_prop(card, x_prop) == 200.0
+    assert eng.read_prop(card, y_prop) == 50.0
+
+    // Finish y_prop; final step returns false, compacts to 0 tweens, and subsequent steps stay idle.
+    assert !eng.step(50_000_000u64)
+    assert eng.read_prop(card, y_prop) == 100.0
+    assert eng.active_count() == 0u64
+    assert eng.tweens.len() == 0u64
+    assert !eng.step(16_000_000u64)
+
+    // OverwriteMode.All kills and compacts all props on target; from() renders immediately at from_val.
+    let tw_a = eng.to(card, x_prop, 0.0, 200u64, 0u64, .Linear, .None)
+    let tw_b = eng.to(card, y_prop, 0.0, 200u64, 0u64, .Linear, .None)
+    let tw_c = eng.from(card, x_prop, 50.0, 200u64, 0u64, .Linear, .All)
+    assert eng.tween_status(tw_a) == .None
+    assert eng.tween_status(tw_b) == .None
+    assert eng.read_prop(card, x_prop) == 50.0
+    assert eng.tween_status(tw_c) == .Some(.Active)
+    assert eng.tweens.len() == 1u64
+
+    // kill_tweens_of and Reduced mode compact tombstones cleanly.
+    eng.kill_tweens_of(card)
+    assert eng.active_count() == 0u64
+    assert eng.tweens.len() == 0u64
+    let tw_d = eng.to(card, x_prop, 300.0, 200u64, 0u64, .Linear, .None)
+    eng.set_motion_mode(.Reduced)
+    assert eng.tween_status(tw_d) == .None
+    assert eng.tweens.len() == 0u64
+    assert eng.read_prop(card, x_prop) == 300.0
+}
+
+test "MotionContext reverts scoped tweens/props and MatchMediaRule syncs lifecycle" {
+    let eng = MotionEngine.new()
+    let panel = TargetId.new(42u64)
+    let px = PropKey.new(1u32)
+    let pz = PropKey.new(2u32)
+    eng.set(panel, px, 20.0)
+
+    let ctx = eng.begin_context()
+    let tw = eng.to(panel, px, 120.0, 200u64, 0u64, .Linear, .Auto)
+    eng.set(panel, pz, 99.0)
+    eng.end_context()
+    assert eng.step(100_000_000u64)
+    assert (eng.read_prop(panel, px) - 70.0).abs() < 0.05
+    assert eng.try_read_prop(panel, pz) == .Some(99.0)
+
+    eng.revert_context(ctx.id)
+    assert eng.tween_status(tw) == .None
+    assert eng.tweens.len() == 0u64
+    assert eng.read_prop(panel, px) == 20.0
+    assert eng.try_read_prop(panel, pz) == .None
+    assert eng.active_count() == 0u64
+
+    let rule = MatchMediaRule.new(768.0, 1920.0, 400.0, 1200.0, .NoPreference)
+    assert rule.sync(mut eng, 500.0, 800.0, .NoPreference) == .Unchanged
+    assert rule.sync(mut eng, 1280.0, 800.0, .NoPreference) == .Activated
+    eng.set_active_context(MotionContext { id: rule.ctx_id })
+    let mtw = eng.to(panel, px, 220.0, 200u64, 0u64, .Linear, .Auto)
+    eng.end_context()
+    assert eng.step(100_000_000u64)
+    assert rule.sync(mut eng, 1280.0, 800.0, .Reduce) == .Reverted
+    assert eng.tween_status(mtw) == .None
+    assert eng.tweens.len() == 0u64
+    assert eng.read_prop(panel, px) == 20.0
+}
+
+test "ease_extra parses multi-segment CustomEase SVG path and evaluates Rough/SlowMo/ExpoScale/Stepped" {
+    let path = "M0,0 C0.126,0.382 0.282,0.674 0.44,0.822 0.632,1.002 0.818,1.001 1,1"
+    let ce = CustomEase.parse(path) catch { _ => { assert false; CustomEase { segments: [] } } }
+    assert ce.segments.len() == 2u64
+    assert ce.eval(0.0) == 0.0
+    assert (ce.eval(1.0) - 1.0).abs() < 0.0001
+    let y_mid = ce.eval(0.44)
+    assert (y_mid - 0.822).abs() < 0.005
+    assert ce.eval(0.8) > 0.99
+
+    // Malformed path fails with std.Malformed.
+    let bad_ok = true
+    let _ = CustomEase.parse("not-a-path") catch { std.Malformed { .. } => { bad_ok = false; CustomEase { segments: [] } } }
+    assert !bad_ok
+
+    // Smooth S + line L + relative c parsing works.
+    let ce2 = CustomEase.parse("M0,0 c0.2,0.5 0.3,0.6 0.5,0.5 S0.8,1 1,1") catch { _ => { assert false; CustomEase { segments: [] } } }
+    assert ce2.segments.len() == 2u64
+    assert (ce2.eval(0.5) - 0.5).abs() < 0.01
+
+    // RoughEase deterministic and bounded when Clamped.
+    let r1 = RoughEase.new(12u32, 1.2, .Clamped, .Both, 1337u64)
+    let r2 = RoughEase.new(12u32, 1.2, .Clamped, .Both, 1337u64)
+    assert r1.eval(0.0) == 0.0 && r1.eval(1.0) == 1.0
+    assert r1.eval(0.37) == r2.eval(0.37)
+    assert r1.eval(0.5) >= 0.0 && r1.eval(0.5) <= 1.0
+
+    // SlowMo standard & yoyo.
+    assert slow_mo(0.0, 0.7, 0.7, .Standard) == 0.0
+    assert slow_mo(1.0, 0.7, 0.7, .Standard) == 1.0
+    assert (slow_mo(0.5, 0.7, 0.7, .Standard) - 0.5).abs() < 0.001
+    assert slow_mo(0.0, 0.7, 0.7, .Yoyo) == 0.0
+    assert slow_mo(0.5, 0.7, 0.7, .Yoyo) == 1.0
+    assert slow_mo(1.0, 0.7, 0.7, .Yoyo) == 0.0
+
+    // ExpoScaleEase keeps visual scale geometric: start + (end - start) * ease(t) == start * (end/start)^t.
+    let ex = expo_scale(0.5, 0.5, 8.0)
+    let geom = 0.5 + (8.0 - 0.5) * ex
+    assert (geom - 2.0).abs() < 0.001
+
+    // SteppedEase discrete steps.
+    assert stepped_ease(0.0, 4u32) == 0.0
+    assert stepped_ease(0.24, 4u32) == 0.0
+    assert (stepped_ease(0.26, 4u32) - 0.25).abs() < 0.001
+    assert (stepped_ease(0.76, 4u32) - 0.75).abs() < 0.001
+    assert stepped_ease(1.0, 4u32) == 1.0
+}
+
+test "draw_svg trims forward, reverse, and sliding polyline segments with matching dash solver" {
+    let line: [Point2; 3] = [
+        Point2 { x: 0.0, y: 0.0 }
+        Point2 { x: 50.0, y: 0.0 }
+        Point2 { x: 100.0, y: 0.0 }
+    ]
+    assert (polyline_length(line) - 100.0).abs() < 0.001
+
+    let fwd: Vec<Point2> = []
+    let flen = trim_polyline(line, DrawRange { start_pct: 0.2, end_pct: 0.8 }, mut fwd)
+    assert (flen - 60.0).abs() < 0.001
+    assert fwd.len() == 3u64
+    assert (fwd[0].x - 20.0).abs() < 0.001 && (fwd[2].x - 80.0).abs() < 0.001
+
+    let rev: Vec<Point2> = []
+    let rlen = trim_polyline(line, DrawRange { start_pct: 0.8, end_pct: 0.2 }, mut rev)
+    assert (rlen - 60.0).abs() < 0.001
+    assert (rev[0].x - 80.0).abs() < 0.001 && (rev[2].x - 20.0).abs() < 0.001
+
+    let ds = draw_svg_dash(100.0, DrawRange { start_pct: 0.2, end_pct: 0.8 })
+    assert (ds.dash_len - 60.0).abs() < 0.001
+    assert (ds.gap_len - 100.0).abs() < 0.001
+    assert (ds.dash_offset - (-20.0)).abs() < 0.001
+
+    let drev = draw_svg_dash(100.0, DrawRange { start_pct: 0.8, end_pct: 0.2 })
+    assert drev.dash_len == ds.dash_len && drev.dash_offset == ds.dash_offset
+}
+
+test "scramble_text and text_plugin reveal deterministically and converge cleanly" {
+    let cfg = ScrambleConfig {
+        charset: .Hex
+        dir: .LeftToRight
+        reveal_delay: 0.2
+        speed: 1.0
+        seed: 99u64
+    }
+    let s1 = scramble_text("HELLO WORLD", 0.5, cfg)
+    let s2 = scramble_text("HELLO WORLD", 0.5, cfg)
+    assert s1 == s2
+    assert s1.len() == 11u64
+    assert s1.byte(5u64) == 32u8
+    assert scramble_text("HELLO WORLD", 1.0, cfg) == "HELLO WORLD"
+
+    let cfg_r = ScrambleConfig {
+        charset: .Binary
+        dir: .RightToLeft
+        reveal_delay: 0.0
+        speed: 1.0
+        seed: 7u64
+    }
+    let sr = scramble_text("ABCDEF", 0.5, cfg_r)
+    assert sr.ends_with("DEF")
+
+    assert text_plugin("alpha beta", "gamma delta", 0.0, .Words) == "alpha beta"
+    assert text_plugin("alpha beta", "gamma delta", 1.0, .Words) == "gamma delta"
+    assert text_plugin("alpha beta", "gamma delta", 0.5, .Words) == "gamma beta"
+    assert text_plugin("cat", "doggy", 0.6, .Chars) == "dog"
+}
+
+test "scroll_smoother damps desktop/touch scroll, parallax speed, and trailing lag to rest" {
+    let ss = ScrollSmoother.new(0.25, 0.08)
+    ss.set_target(400.0, .Animated)
+    let ss_touch = ScrollSmoother.new(0.25, 0.08)
+    ss_touch.set_target(400.0, .Animated)
+    let _ = ss.step(0.05, .Desktop, .Animated)
+    let _ = ss_touch.step(0.05, .Touch, .Animated)
+    assert ss_touch.current_y > ss.current_y
+
+    let ticks: u32 = 0u32
+    while ss.step(0.016, .Desktop, .Animated) && ticks < 400u32 {
+        ticks += 1u32
+    }
+    assert ss.is_settled() && ss.current_y == 400.0 && ss.velocity_y == 0.0
+
+    // data-speed parallax: slower (<1) shifts positive when scrolling past center; faster (>1) shifts negative.
+    let off_slow = smoother_speed_offset(500.0, 400.0, 400.0, 0.5, .Unclamped, 0.0)
+    let off_one = smoother_speed_offset(500.0, 400.0, 400.0, 1.0, .Unclamped, 0.0)
+    let off_fast = smoother_speed_offset(500.0, 400.0, 400.0, 1.5, .Unclamped, 0.0)
+    let off_clamp = smoother_speed_offset(500.0, 400.0, 400.0, 0.5, .Clamped, 40.0)
+    assert off_slow > 0.0 && off_one == 0.0 && off_fast < 0.0
+    assert off_clamp == 40.0
+
+    let lt = LagTracker.new(0.0, 0.16)
+    assert lt.step(100.0, 0.032, .Animated)
+    assert lt.offset(100.0) < 0.0
+    assert !lt.step(100.0, 0.016, .Reduced)
+    assert lt.offset(100.0) == 0.0
+}
+
+test "physics_2d and PhysicsProps closed-form trajectories agree with stepped integration" {
+    let cfg = Physics2DConfig {
+        x0: 0.0
+        y0: 0.0
+        velocity: 200.0
+        angle_deg: -60.0
+        gravity: 400.0
+        acceleration: 0.0
+        accel_angle_deg: 0.0
+        friction: 0.0
+        wind_x: 20.0
+    }
+    let p_half = cfg.sample_at(0.5)
+    assert (p_half.x - (100.0 * 0.5 + 0.5 * 20.0 * 0.25)).abs() < 0.01
+    assert (p_half.y - (-173.205 * 0.5 + 0.5 * 400.0 * 0.25)).abs() < 0.05
+
+    let drag_cfg = Physics2DConfig {
+        x0: 0.0
+        y0: 0.0
+        velocity: 300.0
+        angle_deg: -45.0
+        gravity: 300.0
+        acceleration: 40.0
+        accel_angle_deg: 0.0
+        friction: 1.5
+        wind_x: 10.0
+    }
+    let exact = drag_cfg.sample_at(0.6)
+    let st = drag_cfg.sample_at(0.0)
+    for _ in 0..600 {
+        drag_cfg.step_dt(mut st, 0.001)
+    }
+    assert (st.x - exact.x).abs() < 0.5
+    assert (st.y - exact.y).abs() < 0.5
+
+    let pp = PhysicsPropsConfig { x0: 10.0, velocity: 100.0, acceleration: 20.0, friction: 0.5 }
+    let pe = pp.sample_at(1.0)
+    let pst = pp.sample_at(0.0)
+    for _ in 0..1000 {
+        pp.step_dt(mut pst, 0.001)
+    }
+    assert (pst.value - pe.value).abs() < 0.2
+}
+
+test "gsap_utils covers clamp, wrap, wrap_yoyo, snap, map_range, seeded random, shuffle, and distribute" {
+    assert clamp_f64(15.0, 0.0, 10.0) == 10.0
+    assert clamp_f64(-2.0, 10.0, 0.0) == 0.0
+    assert (wrap_f64(12.0, 0.0, 10.0) - 2.0).abs() < 0.0001
+    assert (wrap_f64(-2.0, 0.0, 10.0) - 8.0).abs() < 0.0001
+    assert (wrap_yoyo(12.0, 0.0, 10.0) - 8.0).abs() < 0.0001
+    assert (wrap_yoyo(23.0, 0.0, 10.0) - 3.0).abs() < 0.0001
+    assert (snap_increment(17.0, 5.0) - 15.0).abs() < 0.0001
+    let tgts: [f64; 4] = [0.0, 25.0, 75.0, 100.0]
+    assert snap_nearest(62.0, tgts) == 75.0
+    assert (normalize_f64(75.0, 50.0, 100.0) - 0.5).abs() < 0.0001
+    assert (interpolate_f64(10.0, 30.0, 0.25) - 15.0).abs() < 0.0001
+    assert (map_range(15.0, 10.0, 20.0, 100.0, 200.0) - 150.0).abs() < 0.0001
+
+    let r_a = random_seeded(77u64, 3u64, 10.0, 20.0)
+    let r_b = random_seeded(77u64, 3u64, 10.0, 20.0)
+    assert r_a == r_b && r_a >= 10.0 && r_a < 20.0
+    let rs = random_snapped(77u64, 3u64, 0.0, 100.0, 5.0)
+    assert (rs - snap_increment(rs, 5.0)).abs() < 0.0001
+
+    let perm1 = shuffle_indices(8u64, 123u64)
+    let perm2 = shuffle_indices(8u64, 123u64)
+    assert perm1.len() == 8u64
+    let seen_sum: u64 = 0u64
+    for i in 0..8u64 {
+        assert perm1[i] == perm2[i]
+        seen_sum += perm1[i]
+    }
+    assert seen_sum == 28u64
+
+    let d_center: Vec<f64> = []
+    distribute_values(5u64, 10.0, 40.0, .Center, .Linear, mut d_center)
+    assert d_center.len() == 5u64
+    assert (d_center[2] - 10.0).abs() < 0.0001
+    assert (d_center[0] - 50.0).abs() < 0.0001
+    assert (d_center[4] - 50.0).abs() < 0.0001
+
+    let d_edges: Vec<f64> = []
+    distribute_values(5u64, 0.0, 100.0, .Edges, .Linear, mut d_edges)
+    assert (d_edges[0] - 0.0).abs() < 0.0001
+    assert (d_edges[2] - 100.0).abs() < 0.0001
+}
+
+test "MotionEngine compacts tombstones across 1000 reverted cycles and zero-duration/kill_all paths" {
+    let eng = MotionEngine.new()
+    let t0 = TargetId.new(0u64)
+    let p0 = PropKey.new(0u32)
+    for _ in 0..1000u64 {
+        let ctx = eng.begin_context()
+        let _ = eng.from_to(t0, p0, 0.0, 100.0, 200u64, 0u64, .Linear, .None)
+        let _ = eng.step(16_666_667u64)
+        eng.revert_context(ctx.id)
+    }
+    assert eng.tweens.len() == 0u64
+    assert eng.props.len() == 0u64
+    assert eng.snapshots.len() == 0u64
+    assert eng.active_count() == 0u64
+
+    // Zero-duration tween completes immediately without leaving a tombstone.
+    let _ = eng.from_to(t0, p0, 0.0, 77.0, 0u64, 0u64, .Linear, .None)
+    assert eng.tweens.len() == 0u64
+    assert eng.read_prop(t0, p0) == 77.0
+
+    // kill_all compacts live tweens to 0.
+    let _ = eng.to(t0, p0, 10.0, 200u64, 0u64, .Linear, .None)
+    assert eng.tweens.len() == 1u64
+    eng.kill_all()
+    assert eng.tweens.len() == 0u64
+}
+
+test "math audit regressions: spring large zeta, physics_2d small-u Taylor, draggable exact drag, custom_bounce continuity" {
+    let base: u64 = 1_000_000_000u64
+
+    // Large overdamped zeta=5000 must not suffer catastrophic cancellation (r1 must stay < 0, spring must move).
+    let extreme_over = bui_tokens.SpringSpec { stiffness: 1000.0, damping_ratio: 5000.0, mass: 1.0 }
+    let s_over = ClosedSpring.to_target(0.0, 100.0, extreme_over, base, false)
+    let (p_over, v_over) = s_over.eval_raw(base + 10_000_000_000u64)
+    assert p_over.is_finite() && v_over.is_finite()
+    assert p_over > 1.0 && p_over < 100.0
+
+    // Continuity around zeta = 1.0 across underdamped / critical / overdamped branches.
+    let sp_u = bui_tokens.SpringSpec { stiffness: 300.0, damping_ratio: 0.9998, mass: 1.0 }
+    let sp_c = bui_tokens.SpringSpec { stiffness: 300.0, damping_ratio: 1.0, mass: 1.0 }
+    let sp_o = bui_tokens.SpringSpec { stiffness: 300.0, damping_ratio: 1.0002, mass: 1.0 }
+    let (pu, vu) = ClosedSpring.to_target(0.0, 100.0, sp_u, base, false).eval_raw(base + 150_000_000u64)
+    let (pc, vc) = ClosedSpring.to_target(0.0, 100.0, sp_c, base, false).eval_raw(base + 150_000_000u64)
+    let (po, vo) = ClosedSpring.to_target(0.0, 100.0, sp_o, base, false).eval_raw(base + 150_000_000u64)
+    assert (pu - pc).abs() < 0.05 && (po - pc).abs() < 0.05
+    assert (vu - vc).abs() < 0.5 && (vo - vc).abs() < 0.5
+
+    // physics_2d small friction*t (u = 1e-5) must match positive gravity displacement (no sign flip cancellation!).
+    let tiny_drag = Physics2DConfig {
+        x0: 0.0
+        y0: 0.0
+        velocity: 0.0
+        angle_deg: 0.0
+        gravity: 400.0
+        acceleration: 0.0
+        accel_angle_deg: 0.0
+        friction: 0.001
+        wind_x: 0.0
+    }
+    let st_small = tiny_drag.sample_at(0.01)
+    let expected_y: f32 = 0.5 * 400.0 * 0.01 * 0.01
+    assert st_small.y > 0.0 && (st_small.y - expected_y).abs() < 0.0005
+
+    // physics_2d step_dt is exact and frame-rate independent vs sample_at.
+    let drag_cfg = Physics2DConfig {
+        x0: 0.0
+        y0: 0.0
+        velocity: 300.0
+        angle_deg: -45.0
+        gravity: 300.0
+        acceleration: 40.0
+        accel_angle_deg: 0.0
+        friction: 1.5
+        wind_x: 10.0
+    }
+    let exact = drag_cfg.sample_at(0.5)
+    let coarse = drag_cfg.sample_at(0.0)
+    for _ in 0..5 {
+        drag_cfg.step_dt(mut coarse, 0.1)
+    }
+    assert (coarse.x - exact.x).abs() < 0.005
+    assert (coarse.y - exact.y).abs() < 0.005
+    assert (coarse.vx - exact.vx).abs() < 0.005
+
+    // draggable throw_step exact exponential drag is frame-rate independent (10x0.05s vs 50x0.01s).
+    let wide = Bounds2D { min_x: -10_000.0, min_y: -10_000.0, max_x: 10_000.0, max_y: 10_000.0 }
+    let t_coarse = ThrowState { x: 0.0, y: 0.0, vx: 500.0, vy: 0.0, friction: 8.0, bounce: 0.5 }
+    let t_fine = ThrowState { x: 0.0, y: 0.0, vx: 500.0, vy: 0.0, friction: 8.0, bounce: 0.5 }
+    for _ in 0..10 { let _ = throw_step(mut t_coarse, wide, 0.05, .Clamp) }
+    for _ in 0..50 { let _ = throw_step(mut t_fine, wide, 0.01, .Clamp) }
+    assert (t_coarse.x - t_fine.x).abs() < 0.01
+
+    // Collapsed zero-width bounds stop cleanly without NaN.
+    let zero_box = Bounds2D { min_x: 10.0, min_y: 10.0, max_x: 10.0, max_y: 10.0 }
+    let t_box = ThrowState { x: std.f32.NAN, y: 10.0, vx: 200.0, vy: 200.0, friction: 4.0, bounce: 0.8 }
+    assert !throw_step(mut t_box, zero_box, 0.016, .Elastic)
+    assert t_box.x == 10.0 && t_box.vx == 0.0
+
+    // custom_bounce scale_y is continuous across [0, 1] with no step jump at 0.08 or 0.40.
+    let prev_sy = custom_bounce(0.0, 0.75, 0.3).scale_y
+    for i in 1..=200 {
+        let u = i.to_f32() / 200.0
+        let cur = custom_bounce(u, 0.75, 0.3)
+        assert (cur.scale_y - prev_sy).abs() < 0.06
+        assert (cur.scale_x * cur.scale_y - 1.0).abs() < 0.001
+        prev_sy = cur.scale_y
+    }
+}
+
+test "math audit regressions: stagger_grid O(1), ease_extra, morph_svg, path_motion, timeline, flip, gsap_utils, scroll_trigger" {
+    // grid_stagger_delays matches single-cell grid_stagger_delay_ms across all From/Axis combos + 0x0 guard.
+    let zero_cfg = GridStaggerConfig { rows: 0u32, cols: 0u32, step_ms: 40.0, from: .Index { idx: 5u32 }, axis: .Both, ease: .Linear }
+    assert grid_stagger_delay_ms(zero_cfg, 0u32, 0u32) == 0.0
+    let froms: [StaggerFrom; 5] = [.Start, .End, .Center, .Edges, .Index { idx: 7u32 }]
+    let axes: [StaggerAxis; 3] = [.Both, .X, .Y]
+    let grid_out: Vec<f32> = []
+    for fr in froms {
+        for ax in axes {
+            let cfg = GridStaggerConfig { rows: 4u32, cols: 5u32, step_ms: 35.0, from: fr, axis: ax, ease: .EaseOutStrong }
+            grid_stagger_delays(cfg, mut grid_out)
+            assert grid_out.len() == 20u64
+            let max_d: f32 = 0.0
+            for r in 0..4u32 {
+                for c in 0..5u32 {
+                    let single = grid_stagger_delay_ms(cfg, r, c)
+                    let batch = grid_out[(r * 5u32 + c).to_u64()]
+                    assert (single - batch).abs() < 0.0001
+                    if batch > max_d { max_d = batch }
+                }
+            }
+            assert (max_d - grid_stagger_total_ms(cfg)).abs() < 0.01
+        }
+    }
+
+    // CustomEase rejects Z before M and clamps x before first segment to segments[0].y0.
+    let z_rejected = false
+    let _ = CustomEase.parse("Z") catch { std.Malformed { .. } => { z_rejected = true; CustomEase { segments: [] } } }
+    assert z_rejected
+    let ce_off = CustomEase.parse("M0.2,0.1 L1.0,1.0") catch { _ => { assert false; CustomEase { segments: [] } } }
+    assert (ce_off.eval(0.05) - 0.1).abs() < 0.001
+    assert (stepped_ease(0.5, 100_000_000u32) - 0.5).abs() < 0.0001
+    assert slow_mo(0.5, 0.9999995, 0.7, .Standard).is_finite()
+
+    // morph_svg handles NaN vertex gracefully and solve_shape_index is symmetric & large-coord safe.
+    let bad_poly: [Point2; 3] = [
+        Point2 { x: 0.0, y: 0.0 }
+        Point2 { x: std.f32.NAN, y: 10.0 }
+        Point2 { x: 10.0, y: 0.0 }
+    ]
+    let resampled: Vec<Point2> = []
+    resample_closed_contour(bad_poly, 6u32, mut resampled)
+    assert resampled.len() == 6u64
+    let sq_a: [Point2; 4] = [
+        Point2 { x: 0.0, y: 0.0 }
+        Point2 { x: 1e10, y: 0.0 }
+        Point2 { x: 1e10, y: 1e10 }
+        Point2 { x: 0.0, y: 1e10 }
+    ]
+    let sq_b: [Point2; 4] = [
+        Point2 { x: 1e10, y: 0.0 }
+        Point2 { x: 1e10, y: 1e10 }
+        Point2 { x: 0.0, y: 1e10 }
+        Point2 { x: 0.0, y: 0.0 }
+    ]
+    let sh_ab = solve_shape_index(sq_a, sq_b)
+    let sh_ba = solve_shape_index(sq_b, sq_a)
+    assert sh_ab == 3u32 && sh_ba == 1u32
+    assert (4u32 - sh_ab) % 4u32 == sh_ba
+
+    // path_motion eval_cubic_tangent handles degenerate vertical endpoint p0 == p1.
+    let vert = CubicBezier2D {
+        p0: Point2 { x: 0.0, y: 0.0 }
+        p1: Point2 { x: 0.0, y: 0.0 }
+        p2: Point2 { x: 0.0, y: 100.0 }
+        p3: Point2 { x: 0.0, y: 100.0 }
+    }
+    let (vtx0, vty0) = eval_cubic_tangent(vert, 0.0)
+    let (vtx1, vty1) = eval_cubic_tangent(vert, 1.0)
+    assert vtx0.abs() < 0.001 && (vty0 - 1.0).abs() < 0.001
+    assert vtx1.abs() < 0.001 && (vty1 - 1.0).abs() < 0.001
+
+    // Timeline: RepeatMode.Once ignores repeat_count, zero-duration track waits for start_offset, PrevStart tracks sequence.
+    let t0: u64 = 1_000_000_000u64
+    let tl = Timeline.new(t0)
+    let _ = tl.sequence(100u64, 0.0, 10.0, .Linear)
+    let tr_zero = tl.sequence(0u64, 10.0, 99.0, .Linear)
+    let tr_prev = tl.at_pos(.PrevStart, 100u64, 0.0, 50.0, .Linear)
+    assert tl.sample(tr_zero, t0 + 50_000_000u64, false) == 10.0
+    assert tl.sample(tr_zero, t0 + 100_000_000u64, false) == 99.0
+    assert tl.sample(tr_prev, t0 + 50_000_000u64, false) == 0.0
+    assert (tl.sample(tr_prev, t0 + 150_000_000u64, false) - 25.0).abs() < 0.1
+    tl.set_repeat(3u32, .Once)
+    assert !tl.is_playing(t0 + 250_000_000u64, false)
+
+    // flip_compute with infinite last.w falls back cleanly to sx == 1.0.
+    let fd = flip_compute(
+        Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0 }
+        Rect { x: 0.0, y: 0.0, w: std.f32.INFINITY, h: 50.0 }
+    )
+    assert fd.sx == 1.0 && fd.sy == 1.0
+
+    // gsap_utils: wrap_f64 strict < hi on tiny negative, snap_nearest skips leading NaN, even distribute_values spans [base, base+amount].
+    let w_tiny = wrap_f64(-1e-18, 0.0, 10.0)
+    assert w_tiny >= 0.0 && w_tiny < 10.0
+    let nan_tgts: [f64; 3] = [std.f64.NAN, 20.0, 80.0]
+    assert snap_nearest(25.0, nan_tgts) == 20.0
+    let even_c: Vec<f64> = []
+    distribute_values(4u64, 10.0, 40.0, .Center, .Linear, mut even_c)
+    assert (even_c[0] - 50.0).abs() < 0.0001 && (even_c[1] - 10.0).abs() < 0.0001
+    assert (even_c[2] - 10.0).abs() < 0.0001 && (even_c[3] - 50.0).abs() < 0.0001
+    let even_e: Vec<f64> = []
+    distribute_values(4u64, 0.0, 100.0, .Edges, .Linear, mut even_e)
+    assert (even_e[0] - 0.0).abs() < 0.0001 && (even_e[1] - 100.0).abs() < 0.0001
+
+    // scroll_trigger fast downward jump past midpoint fires on_enter (not on_enter_back).
+    let st = ScrollTriggerState.new(0.0)
+    let acts = TriggerActions { on_enter: .Play, on_leave: .Pause, on_enter_back: .Reverse, on_leave_back: .Reset }
+    assert st.update(50.0, 100.0, 300.0, 0.016, acts, true) == .None
+    assert st.update(260.0, 100.0, 300.0, 0.016, acts, true) == .Play
+
+    // scramble_text huge speed does not overflow/trap.
+    let sc = scramble_text("SAFE", 0.5, ScrambleConfig { charset: .Hex, dir: .LeftToRight, reveal_delay: 0.0, speed: 1e30, seed: 1u64 })
+    assert sc.len() == 4u64
+}

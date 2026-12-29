@@ -1,0 +1,133 @@
+/// GSAP-style `DrawSVG` stroke segment trimming, reverse draw, sliding range, and dash solver (`caps: []`).
+namespace bui_motion
+
+/// Normalized visible segment `[start_pct, end_pct]` in `[0.0, 1.0]` (`end < start` draws in reverse, `8` bytes).
+@derive(Eq, Show, Copy)
+pub struct DrawRange {
+    pub start_pct: f32
+    pub end_pct: f32
+}
+
+/// SVG/vector stroke-dash triple (`stroke-dasharray: dash_len gap_len; stroke-dashoffset: dash_offset`, `12` bytes).
+@derive(Eq, Show, Copy)
+pub struct DashSpec {
+    pub dash_len: f32
+    pub gap_len: f32
+    pub dash_offset: f32
+}
+
+/// Computes `DashSpec` covering `[start_pct, end_pct]` across a path of `total_len` pixels.
+/// Handles forward draw (`0..p`), reverse draw (`end < start`), and sliding ranges (`0.2..0.8`).
+pub fn draw_svg_dash(total_len: f32, range: DrawRange) -> DashSpec {
+    let len = std.f32.max(finite_or(total_len, 0.0), 0.0)
+    if len <= 0.000001 {
+        return DashSpec { dash_len: 0.0, gap_len: 0.0, dash_offset: 0.0 }
+    }
+    let a = std.f32.clamp(finite_or(range.start_pct, 0.0), 0.0, 1.0)
+    let b = std.f32.clamp(finite_or(range.end_pct, 1.0), 0.0, 1.0)
+    let lo = std.f32.min(a, b)
+    let hi = std.f32.max(a, b)
+    let vis = (hi - lo) * len
+    if vis <= 0.000001 {
+        return DashSpec { dash_len: 0.0, gap_len: len, dash_offset: 0.0 }
+    }
+    DashSpec {
+        dash_len: vis
+        gap_len: len
+        dash_offset: -lo * len
+    }
+}
+
+/// Returns total Euclidean arc length of polyline `points`.
+pub fn polyline_length(points: [Point2]) -> f32 {
+    if points.len() < 2u64 {
+        return 0.0
+    }
+    let total: f32 = 0.0
+    for i in 1..points.len() {
+        let seg = std.f32.hypot(points[i].x - points[i - 1u64].x, points[i].y - points[i - 1u64].y)
+        if seg.is_finite() && seg > 0.0 {
+            total += seg
+        }
+    }
+    total
+}
+
+priv fn sample_polyline_at(points: [Point2], cum: [f32], dist: f32) -> Point2 {
+    let n = points.len()
+    if n == 0u64 { return Point2 { x: 0.0, y: 0.0 } }
+    if n == 1u64 || dist <= 0.0 { return points[0] }
+    let last = n - 1u64
+    if dist >= cum[last] { return points[last] }
+    for i in 1..n {
+        if dist <= cum[i] {
+            let s0 = cum[i - 1u64]
+            let span = cum[i] - s0
+            if span <= 0.000001 {
+                return points[i]
+            }
+            let t = std.f32.clamp((dist - s0) / span, 0.0, 1.0)
+            return Point2 {
+                x: std.f32.lerp(points[i - 1u64].x, points[i].x, t)
+                y: std.f32.lerp(points[i - 1u64].y, points[i].y, t)
+            }
+        }
+    }
+    points[last]
+}
+
+/// Trims polyline `points` to arc-length range `range`, writing vertices into reusable `out`.
+/// When `range.end_pct < range.start_pct`, vertices are emitted in reverse order.
+/// Returns the trimmed arc length in pixels.
+pub fn trim_polyline(points: [Point2], range: DrawRange, mut out: Vec<Point2>) -> f32 {
+    out.clear()
+    let n = points.len()
+    if n < 2u64 {
+        return 0.0
+    }
+    let cum: Vec<f32> = Vec.with_capacity(n)
+    cum.push(0.0)
+    let total: f32 = 0.0
+    for i in 1..n {
+        let seg = std.f32.hypot(points[i].x - points[i - 1u64].x, points[i].y - points[i - 1u64].y)
+        if seg.is_finite() && seg > 0.0 {
+            total += seg
+        }
+        cum.push(total)
+    }
+    if total <= 0.000001 {
+        return 0.0
+    }
+
+    let raw_a = std.f32.clamp(finite_or(range.start_pct, 0.0), 0.0, 1.0)
+    let raw_b = std.f32.clamp(finite_or(range.end_pct, 1.0), 0.0, 1.0)
+    let reverse = raw_b < raw_a
+    let lo_d = std.f32.min(raw_a, raw_b) * total
+    let hi_d = std.f32.max(raw_a, raw_b) * total
+    if hi_d - lo_d <= 0.000001 {
+        return 0.0
+    }
+
+    let fwd: Vec<Point2> = Vec.with_capacity(n + 2u64)
+    fwd.push(sample_polyline_at(points, cum.view_of(), lo_d))
+    for i in 1..(n - 1u64) {
+        let d = cum[i]
+        if d > lo_d + 0.000001 && d < hi_d - 0.000001 {
+            fwd.push(points[i])
+        }
+    }
+    fwd.push(sample_polyline_at(points, cum.view_of(), hi_d))
+
+    if reverse {
+        let k = fwd.len()
+        while k > 0u64 {
+            k -= 1u64
+            out.push(fwd[k])
+        }
+    } else {
+        for p in fwd.view_of() {
+            out.push(p)
+        }
+    }
+    hi_d - lo_d
+}

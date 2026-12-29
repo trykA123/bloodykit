@@ -1,0 +1,150 @@
+/// GSAP-style 2D grid stagger delay solver with `Start`, `End`, `Center`, `Edges`, `Index`, and `Random` (`caps: []`).
+namespace bui_motion
+
+/// Origin rule for 2D grid stagger propagation (16 bytes).
+@derive(Eq, Show, Copy)
+pub enum StaggerFrom {
+    Start
+    End
+    Center
+    Edges
+    Index { idx: u32 }
+    Random { seed: u64 }
+}
+
+/// Axis weighting bias for grid stagger distances (1 byte).
+@derive(Eq, Show, Copy)
+pub enum StaggerAxis {
+    Both
+    X
+    Y
+}
+
+/// Configuration for computing per-cell stagger delays across a `rows x cols` grid (44 bytes).
+@derive(Eq, Show, Copy)
+pub struct GridStaggerConfig {
+    pub rows: u32
+    pub cols: u32
+    pub step_ms: f32
+    pub from: StaggerFrom
+    pub axis: StaggerAxis
+    pub ease: Ease
+}
+
+priv fn axis_dist(dx: f32, dy: f32, axis: StaggerAxis) -> f32 {
+    match axis {
+        .Both => std.f32.hypot(dx, dy)
+        .X => dx.abs()
+        .Y => dy.abs()
+    }
+}
+
+priv fn raw_cell_dist(cfg: GridStaggerConfig, row: u32, col: u32) -> f32 {
+    let rows = if cfg.rows == 0u32 { 1u32 } else { cfg.rows }
+    let cols = if cfg.cols == 0u32 { 1u32 } else { cfg.cols }
+    let r = row.to_f32()
+    let c = col.to_f32()
+    let max_r = (rows - 1u32).to_f32()
+    let max_c = (cols - 1u32).to_f32()
+    match cfg.from {
+        .Start => axis_dist(c, r, cfg.axis)
+        .End => axis_dist(max_c - c, max_r - r, cfg.axis)
+        .Center => axis_dist(c - max_c * 0.5, r - max_r * 0.5, cfg.axis)
+        .Edges => {
+            let edge_x = std.f32.min(c, max_c - c)
+            let edge_y = std.f32.min(r, max_r - r)
+            match cfg.axis {
+                .Both => std.f32.min(edge_x, edge_y)
+                .X => edge_x
+                .Y => edge_y
+            }
+        }
+        .Index { idx } => {
+            let cols64 = cols.to_u64()
+            let total = rows.to_u64() * cols64
+            let idx64 = idx.to_u64()
+            let clamped = if idx64 >= total { total - 1u64 } else { idx64 }
+            let tr = (clamped / cols64).to_f32()
+            let tc = (clamped % cols64).to_f32()
+            axis_dist(c - tc, r - tr, cfg.axis)
+        }
+        .Random { seed } => {
+            let tag = row.to_u64() * 0x1_0000_0000u64 + col.to_u64()
+            let stream = Seed.new(seed).derive(tag)
+            stream.next_f32_unit()
+        }
+    }
+}
+
+priv fn max_grid_dist(cfg: GridStaggerConfig) -> f32 {
+    let rows = if cfg.rows == 0u32 { 1u32 } else { cfg.rows }
+    let cols = if cfg.cols == 0u32 { 1u32 } else { cfg.cols }
+    let max_r = (rows - 1u32).to_f32()
+    let max_c = (cols - 1u32).to_f32()
+    match cfg.from {
+        .Start => axis_dist(max_c, max_r, cfg.axis)
+        .End => axis_dist(max_c, max_r, cfg.axis)
+        .Center => axis_dist(max_c * 0.5, max_r * 0.5, cfg.axis)
+        .Edges => {
+            let max_ex = ((cols - 1u32) / 2u32).to_f32()
+            let max_ey = ((rows - 1u32) / 2u32).to_f32()
+            match cfg.axis {
+                .Both => std.f32.min(max_ex, max_ey)
+                .X => max_ex
+                .Y => max_ey
+            }
+        }
+        .Index { idx } => {
+            let cols64 = cols.to_u64()
+            let total = rows.to_u64() * cols64
+            let idx64 = idx.to_u64()
+            let clamped = if idx64 >= total { total - 1u64 } else { idx64 }
+            let tr = (clamped / cols64).to_f32()
+            let tc = (clamped % cols64).to_f32()
+            let dx = std.f32.max(tc, max_c - tc)
+            let dy = std.f32.max(tr, max_r - tr)
+            axis_dist(dx, dy, cfg.axis)
+        }
+        .Random { .. } => 1.0
+    }
+}
+
+priv fn cell_delay_with_max(cfg: GridStaggerConfig, rr: u32, cc: u32, step: f32, hi: f32) -> f32 {
+    if hi <= 0.00001 || step <= 0.0 {
+        return 0.0
+    }
+    let norm = std.f32.clamp(raw_cell_dist(cfg, rr, cc) / hi, 0.0, 1.0)
+    let eased = cfg.ease.eval(norm)
+    eased * step * hi
+}
+
+/// Computes the stagger start delay in milliseconds for cell `(row, col)`.
+pub fn grid_stagger_delay_ms(cfg: GridStaggerConfig, row: u32, col: u32) -> f32 {
+    let rows = if cfg.rows == 0u32 { 1u32 } else { cfg.rows }
+    let cols = if cfg.cols == 0u32 { 1u32 } else { cfg.cols }
+    let rr = if row >= rows { rows - 1u32 } else { row }
+    let cc = if col >= cols { cols - 1u32 } else { col }
+    let step = std.f32.max(finite_or(cfg.step_ms, 0.0), 0.0)
+    let hi = max_grid_dist(cfg)
+    cell_delay_with_max(cfg, rr, cc, step, hi)
+}
+
+/// Writes row-major stagger start delays in milliseconds into reusable buffer `out` in O(rows * cols).
+pub fn grid_stagger_delays(cfg: GridStaggerConfig, mut out: Vec<f32>) {
+    out.clear()
+    let rows = if cfg.rows == 0u32 { 1u32 } else { cfg.rows }
+    let cols = if cfg.cols == 0u32 { 1u32 } else { cfg.cols }
+    let step = std.f32.max(finite_or(cfg.step_ms, 0.0), 0.0)
+    let hi = max_grid_dist(cfg)
+    for r in 0..rows {
+        for c in 0..cols {
+            out.push(cell_delay_with_max(cfg, r, c, step, hi))
+        }
+    }
+}
+
+/// Returns total stagger spread across the grid in milliseconds.
+pub fn grid_stagger_total_ms(cfg: GridStaggerConfig) -> f32 {
+    let step = std.f32.max(finite_or(cfg.step_ms, 0.0), 0.0)
+    step * max_grid_dist(cfg)
+}

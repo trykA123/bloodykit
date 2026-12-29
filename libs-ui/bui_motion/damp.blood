@@ -1,0 +1,81 @@
+/// Frame-rate independent exponential damping (`x + (target - x) * (1 - exp(-dt / tau))`, `caps: []`).
+namespace bui_motion
+
+priv const MIN_TAU_SEC: f32 = 0.00001
+priv const DEFAULT_DAMP_EPS: f32 = 0.05
+
+/// Exponentially damped 1D state with rest-threshold snapping for zero idle frames (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct DampState {
+    pub value: f32
+    pub target: f32
+    pub tau_sec: f32
+    pub eps: f32
+}
+
+/// Computes exact frame-rate independent exponential damping toward `target`.
+pub fn damp_exp(current: f32, target: f32, dt_sec: f32, tau_sec: f32) -> f32 {
+    let tg = if target.is_finite() { target } else { 0.0 }
+    let cur = if current.is_finite() { current } else { tg }
+    if dt_sec.is_nan() || !dt_sec.is_finite() || dt_sec <= 0.0 {
+        return cur
+    }
+    if tau_sec.is_nan() || !tau_sec.is_finite() || tau_sec <= MIN_TAU_SEC {
+        return tg
+    }
+    let alpha = 1.0 - std.f32.exp(-dt_sec / tau_sec)
+    cur + (tg - cur) * std.f32.clamp(alpha, 0.0, 1.0)
+}
+
+/// Creates a resting `DampState` positioned at `value` with time constant `tau_sec`.
+pub fn DampState.at(value: f32, tau_sec: f32) -> DampState {
+    let v = if value.is_finite() { value } else { 0.0 }
+    let tau = if tau_sec.is_finite() && tau_sec > MIN_TAU_SEC { tau_sec } else { 0.08 }
+    DampState { value: v, target: v, tau_sec: tau, eps: DEFAULT_DAMP_EPS }
+}
+
+/// Creates a `DampState` with custom rest epsilon.
+pub fn DampState.with_eps(value: f32, tau_sec: f32, eps: f32) -> DampState {
+    let s = DampState.at(value, tau_sec)
+    let e = if eps.is_finite() && eps >= 0.0 { eps } else { DEFAULT_DAMP_EPS }
+    DampState { value: s.value, target: s.target, tau_sec: s.tau_sec, eps: e }
+}
+
+/// Updates target (jumps immediately when `reduced` is true).
+pub fn DampState.set_target(mut s: DampState, next_target: f32, reduced: bool) {
+    let tg = if next_target.is_finite() { next_target } else { s.target }
+    s.target = tg
+    if reduced {
+        s.value = tg
+    }
+}
+
+/// Returns true iff `value` is within `eps` of `target`.
+pub fn DampState.is_settled(s: DampState) -> bool {
+    (s.target - s.value).abs() <= s.eps
+}
+
+/// Advances `s` by `dt_sec`. Returns `true` while moving, snaps to `target` and returns `false` at rest.
+pub fn DampState.step(mut s: DampState, dt_sec: f32, reduced: bool) -> bool {
+    if reduced {
+        s.value = s.target
+        return false
+    }
+    s.value = damp_exp(s.value, s.target, dt_sec, s.tau_sec)
+    if s.is_settled() {
+        s.value = s.target
+        false
+    } else {
+        true
+    }
+}
+
+/// Advances `s` by `min(dt_sec, bui_tokens.MAX_STEP_DT_SEC)` to avoid huge post-sleep jumps.
+pub fn DampState.step_clamped(mut s: DampState, dt_sec: f32, reduced: bool) -> bool {
+    let clamped = if dt_sec.is_finite() && dt_sec > 0.0 {
+        std.f32.min(dt_sec, bui_tokens.MAX_STEP_DT_SEC)
+    } else {
+        0.0
+    }
+    s.step(clamped, reduced)
+}

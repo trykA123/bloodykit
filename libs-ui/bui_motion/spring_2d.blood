@@ -1,0 +1,147 @@
+/// Coupled 2D closed-form springs, magnetic detent pull, and spring-smoothed 3D card tilt (`caps: []`).
+namespace bui_motion
+
+/// 2D vector in logical pixels or normalized coordinates (8 bytes).
+@derive(Eq, Show, Copy)
+pub struct Vec2 {
+    pub x: f32
+    pub y: f32
+}
+
+/// Two coupled closed-form 1D springs for interruptible 2D motion (80 bytes; borrows without `Copy`).
+@derive(Eq, Show)
+pub struct Spring2D {
+    pub x: ClosedSpring
+    pub y: ClosedSpring
+}
+
+/// Spring-smoothed 3D card tilt controller mapping normalized pointer coords to `(rot_x_deg, rot_y_deg)`.
+@derive(Eq, Show)
+pub struct TiltSpring {
+    pub angles: Spring2D
+    pub max_deg: f32
+}
+
+/// Creates a resting `Spring2D` at `(x, y)`.
+pub fn Spring2D.at(x: f32, y: f32, spec: bui_tokens.SpringSpec, now_ns: u64) -> Spring2D {
+    Spring2D {
+        x: ClosedSpring.at(x, spec, now_ns)
+        y: ClosedSpring.at(y, spec, now_ns)
+    }
+}
+
+/// Creates a `Spring2D` starting at `(x, y)` and moving toward `(tx, ty)`.
+pub fn Spring2D.to_target(
+    x: f32
+    y: f32
+    tx: f32
+    ty: f32
+    spec: bui_tokens.SpringSpec
+    now_ns: u64
+    reduced: bool
+) -> Spring2D {
+    Spring2D {
+        x: ClosedSpring.to_target(x, tx, spec, now_ns, reduced)
+        y: ClosedSpring.to_target(y, ty, spec, now_ns, reduced)
+    }
+}
+
+/// Evaluates current `(x, y)` position at `now_ns`.
+pub fn Spring2D.eval(s: Spring2D, now_ns: u64) -> (f32, f32) {
+    let (px, _) = s.x.eval(now_ns)
+    let (py, _) = s.y.eval(now_ns)
+    (px, py)
+}
+
+/// Evaluates exact `(pos, vel)` vectors at `now_ns` without snapping.
+pub fn Spring2D.eval_pos_vel(s: Spring2D, now_ns: u64) -> (Vec2, Vec2) {
+    let (px, vx) = s.x.eval_raw(now_ns)
+    let (py, vy) = s.y.eval_raw(now_ns)
+    (Vec2 { x: px, y: py }, Vec2 { x: vx, y: vy })
+}
+
+/// Retargets both axes at `now_ns` preserving exact 2D position and velocity.
+pub fn Spring2D.retarget(mut s: Spring2D, tx: f32, ty: f32, now_ns: u64, reduced: bool) {
+    s.x.retarget(tx, now_ns, reduced)
+    s.y.retarget(ty, now_ns, reduced)
+}
+
+/// Updates spring parameters on both axes while preserving exact 2D position and velocity.
+pub fn Spring2D.with_spec(mut s: Spring2D, next_spec: bui_tokens.SpringSpec, now_ns: u64) {
+    s.x.with_spec(next_spec, now_ns)
+    s.y.with_spec(next_spec, now_ns)
+}
+
+/// Returns true iff both axes are settled at `now_ns`.
+pub fn Spring2D.is_settled(s: Spring2D, now_ns: u64) -> bool {
+    s.x.is_settled(now_ns) && s.y.is_settled(now_ns)
+}
+
+/// Freezes settled axes and returns true while either axis is still moving.
+pub fn Spring2D.settle_if_done(mut s: Spring2D, now_ns: u64) -> bool {
+    let ax = s.x.settle_if_done(now_ns)
+    let ay = s.y.settle_if_done(now_ns)
+    ax || ay
+}
+
+/// Computes magnetic detent pull `(ox, oy)` for pointer delta `(dx, dy)` relative to target center.
+/// Applies smooth quadratic falloff inside `radius` and returns `(0.0, 0.0)` outside.
+pub fn magnetic_pull(dx: f32, dy: f32, radius: f32, strength: f32) -> (f32, f32) {
+    let x = finite_or(dx, 0.0)
+    let y = finite_or(dy, 0.0)
+    let r = finite_or(radius, 0.0)
+    let st = std.f32.clamp(finite_or(strength, 0.0), 0.0, 1.0)
+    if r <= 0.0001 || st <= 0.0 {
+        return (0.0, 0.0)
+    }
+    let dist = std.f32.hypot(x, y)
+    if dist >= r || dist <= 0.00001 {
+        return (0.0, 0.0)
+    }
+    let u = 1.0 - dist / r
+    // Smooth quadratic halo peaking near center with gentle detent fade to zero at edge.
+    let weight = st * u * (2.0 - u)
+    (x * weight, y * weight)
+}
+
+/// Maps normalized card pointer coordinates `(nx, ny)` in `[-1.0, 1.0]` to `(rot_x_deg, rot_y_deg)`.
+pub fn tilt_angles(nx: f32, ny: f32, max_deg: f32) -> (f32, f32) {
+    let cx = std.f32.clamp(finite_or(nx, 0.0), -1.0, 1.0)
+    let cy = std.f32.clamp(finite_or(ny, 0.0), -1.0, 1.0)
+    let cap = std.f32.max(finite_or(max_deg, 0.0), 0.0)
+    (-cy * cap, cx * cap)
+}
+
+/// Creates a resting `TiltSpring` capped at `max_deg` degrees.
+pub fn TiltSpring.new(max_deg: f32, spec: bui_tokens.SpringSpec, now_ns: u64) -> TiltSpring {
+    TiltSpring {
+        angles: Spring2D.at(0.0, 0.0, spec, now_ns)
+        max_deg: std.f32.clamp(finite_or(max_deg, 10.0), 0.0, 45.0)
+    }
+}
+
+/// Updates target tilt angles from normalized pointer position `(nx, ny)` in `[-1.0, 1.0]`.
+pub fn TiltSpring.set_pointer(mut ts: TiltSpring, nx: f32, ny: f32, now_ns: u64, reduced: bool) {
+    let (rx, ry) = tilt_angles(nx, ny, ts.max_deg)
+    ts.angles.retarget(rx, ry, now_ns, reduced)
+}
+
+/// Returns card tilt smoothly to flat `(0.0, 0.0)`.
+pub fn TiltSpring.reset(mut ts: TiltSpring, now_ns: u64, reduced: bool) {
+    ts.angles.retarget(0.0, 0.0, now_ns, reduced)
+}
+
+/// Evaluates current `(rot_x_deg, rot_y_deg)` at `now_ns`.
+pub fn TiltSpring.eval(ts: TiltSpring, now_ns: u64) -> (f32, f32) {
+    ts.angles.eval(now_ns)
+}
+
+/// Returns true iff tilt has settled at `now_ns`.
+pub fn TiltSpring.is_settled(ts: TiltSpring, now_ns: u64) -> bool {
+    ts.angles.is_settled(now_ns)
+}
+
+/// Freezes settled axes and returns true while tilt is still moving.
+pub fn TiltSpring.settle_if_done(mut ts: TiltSpring, now_ns: u64) -> bool {
+    ts.angles.settle_if_done(now_ns)
+}

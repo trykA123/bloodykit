@@ -1,0 +1,201 @@
+/// Torph-style deterministic codepoint diffing, glyph morph poses, and numeric-run detection (`caps: []`).
+namespace bui_motion
+
+/// Single edit operation aligning codepoints of `from` and `to` (12 bytes).
+@derive(Eq, Show, Copy)
+pub enum MorphOp {
+    Keep { from_idx: u32, to_idx: u32 }
+    Exit { from_idx: u32 }
+    Enter { to_idx: u32 }
+}
+
+/// Interpolated transform state for one morphing glyph slot (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct GlyphPose {
+    pub x: f32
+    pub y_offset: f32
+    pub opacity: f32
+    pub scale: f32
+}
+
+/// Contiguous ASCII digit run within a string, ready for delegation to `odometer` (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct NumericRun {
+    pub start: u32
+    pub end: u32
+    pub value: u64
+}
+
+priv fn collect_chars(s: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = Vec.with_capacity(s.len())
+    for c in s.chars() {
+        out.push(c)
+    }
+    out
+}
+
+/// Computes a deterministic minimal diff between `from` and `to` Unicode scalar sequences.
+/// Trims common prefix/suffix first, then runs bounded LCS on the differing middle span.
+pub fn morph_diff(from: str, to: str) -> Vec<MorphOp> {
+    let a = collect_chars(from)
+    let b = collect_chars(to)
+    let na = a.len()
+    let nb = b.len()
+
+    let prefix: u64 = 0u64
+    while prefix < na && prefix < nb && a[prefix] == b[prefix] {
+        prefix += 1u64
+    }
+
+    let suffix: u64 = 0u64
+    while suffix < (na - prefix) && suffix < (nb - prefix) &&
+        a[na - 1u64 - suffix] == b[nb - 1u64 - suffix] {
+        suffix += 1u64
+    }
+
+    let ops: Vec<MorphOp> = Vec.with_capacity(na + nb)
+    for i in 0..prefix {
+        ops.push(.Keep { from_idx: i.to_u32(), to_idx: i.to_u32() })
+    }
+
+    let ma = na - prefix - suffix
+    let mb = nb - prefix - suffix
+    if ma == 0u64 {
+        for j in 0..mb {
+            ops.push(.Enter { to_idx: (prefix + j).to_u32() })
+        }
+    } else if mb == 0u64 {
+        for i in 0..ma {
+            ops.push(.Exit { from_idx: (prefix + i).to_u32() })
+        }
+    } else if ma * mb <= 4096u64 {
+        // Exact bottom-up LCS DP on the middle slice.
+        let cols = mb + 1u64
+        let dp: Vec<u32> = Vec.filled((ma + 1u64) * cols, 0u32)
+        let ri = ma
+        while ri > 0u64 {
+            ri -= 1u64
+            let cj = mb
+            while cj > 0u64 {
+                cj -= 1u64
+                let cell = ri * cols + cj
+                if a[prefix + ri] == b[prefix + cj] {
+                    dp[cell] = dp[(ri + 1u64) * cols + (cj + 1u64)] + 1u32
+                } else {
+                    let down = dp[(ri + 1u64) * cols + cj]
+                    let right = dp[ri * cols + (cj + 1u64)]
+                    dp[cell] = if down >= right { down } else { right }
+                }
+            }
+        }
+        let i: u64 = 0u64
+        let j: u64 = 0u64
+        while i < ma && j < mb {
+            if a[prefix + i] == b[prefix + j] {
+                ops.push(.Keep { from_idx: (prefix + i).to_u32(), to_idx: (prefix + j).to_u32() })
+                i += 1u64
+                j += 1u64
+            } else {
+                let down = dp[(i + 1u64) * cols + j]
+                let right = dp[i * cols + (j + 1u64)]
+                if down >= right {
+                    ops.push(.Exit { from_idx: (prefix + i).to_u32() })
+                    i += 1u64
+                } else {
+                    ops.push(.Enter { to_idx: (prefix + j).to_u32() })
+                    j += 1u64
+                }
+            }
+        }
+        while i < ma {
+            ops.push(.Exit { from_idx: (prefix + i).to_u32() })
+            i += 1u64
+        }
+        while j < mb {
+            ops.push(.Enter { to_idx: (prefix + j).to_u32() })
+            j += 1u64
+        }
+    } else {
+        // Large-string linear fallback: keep order deterministic with zero quadratic allocation.
+        for i in 0..ma {
+            ops.push(.Exit { from_idx: (prefix + i).to_u32() })
+        }
+        for j in 0..mb {
+            ops.push(.Enter { to_idx: (prefix + j).to_u32() })
+        }
+    }
+
+    for k in 0..suffix {
+        let fi = na - suffix + k
+        let ti = nb - suffix + k
+        ops.push(.Keep { from_idx: fi.to_u32(), to_idx: ti.to_u32() })
+    }
+    ops
+}
+
+/// Evaluates interpolated `(x, y_offset, opacity, scale)` for a single `MorphOp` at `t` in `[0.0, 1.0]`.
+/// Exact convergence: `t = 0.0` shows only `Keep` + `Exit` at `from_x`; `t = 1.0` shows only `Keep` + `Enter` at `to_x`.
+pub fn morph_glyph_pose(
+    op: MorphOp
+    from_x: f32
+    to_x: f32
+    t: f32
+    dy_px: f32
+) -> GlyphPose {
+    let u = std.f32.clamp(finite_or(t, 1.0), 0.0, 1.0)
+    let fx = finite_or(from_x, 0.0)
+    let tx = finite_or(to_x, fx)
+    let dy = finite_or(dy_px, 8.0)
+    match op {
+        .Keep { .. } => GlyphPose {
+            x: std.f32.lerp(fx, tx, u)
+            y_offset: 0.0
+            opacity: 1.0
+            scale: 1.0
+        }
+        .Exit { .. } => GlyphPose {
+            x: fx
+            y_offset: -dy * u
+            opacity: 1.0 - u
+            scale: std.f32.lerp(1.0, 0.88, u)
+        }
+        .Enter { .. } => GlyphPose {
+            x: tx
+            y_offset: dy * (1.0 - u)
+            opacity: u
+            scale: std.f32.lerp(0.88, 1.0, u)
+        }
+    }
+}
+
+/// Detects contiguous ASCII digit runs `[start, end)` (byte indices) with saturating `u64` value
+/// so callers can delegate numeric spans to `odometer` rolling wheels.
+pub fn find_numeric_runs(s: str) -> Vec<NumericRun> {
+    let runs: Vec<NumericRun> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            let start = i
+            let val: u64 = 0u64
+            while i < n {
+                let d = s.byte(i)
+                if d < 48u8 || d > 57u8 {
+                    break
+                }
+                let digit = (d - 48u8).to_u64()
+                if val > (std.u64.MAX - digit) / 10u64 {
+                    val = std.u64.MAX
+                } else {
+                    val = val * 10u64 + digit
+                }
+                i += 1u64
+            }
+            runs.push(NumericRun { start: start.to_u32(), end: i.to_u32(), value: val })
+        } else {
+            i += 1u64
+        }
+    }
+    runs
+}

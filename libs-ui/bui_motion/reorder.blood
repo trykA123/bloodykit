@@ -1,0 +1,61 @@
+/// Motion-style `Reorder`: drag-to-reorder index solver and sibling FLIP offset targets (`caps: []`).
+namespace bui_motion
+
+/// Solves target slot index as a dragged item's center `drag_center_y` crosses sibling midpoints.
+pub fn solve_reorder_index(
+    drag_center_y: f32
+    item_heights: [f32]
+    gap_px: f32
+    current_idx: u32
+) -> u32 {
+    let n = item_heights.len()
+    if n == 0u64 {
+        return 0u32
+    }
+    let gap = std.f32.max(finite_or(gap_px, 0.0), 0.0)
+    let cy = finite_or(drag_center_y, 0.0)
+    let cursor: f32 = 0.0
+    for i in 0..n {
+        let h = std.f32.max(finite_or(item_heights[i], 0.0), 0.0)
+        let mid = cursor + h * 0.5
+        if cy < mid {
+            return i.to_u32()
+        }
+        cursor += h + gap
+    }
+    let fallback = (n - 1u64).to_u32()
+    let _ = current_idx
+    fallback
+}
+
+/// Computes sibling vertical FLIP offset deltas when dragging slot `from_idx` into slot `to_idx`.
+/// Writes one offset per item into reusable buffer `out`.
+pub fn reorder_offsets(
+    item_heights: [f32]
+    gap_px: f32
+    from_idx: u32
+    to_idx: u32
+    mut out: Vec<f32>
+) {
+    out.clear()
+    let n = item_heights.len()
+    if n == 0u64 {
+        return
+    }
+    let gap = std.f32.max(finite_or(gap_px, 0.0), 0.0)
+    let fi = if from_idx.to_u64() >= n { n - 1u64 } else { from_idx.to_u64() }
+    let ti = if to_idx.to_u64() >= n { n - 1u64 } else { to_idx.to_u64() }
+    let drag_span = std.f32.max(finite_or(item_heights[fi], 0.0), 0.0) + gap
+
+    for i in 0..n {
+        if i == fi {
+            out.push(0.0)
+        } else if fi < ti && i > fi && i <= ti {
+            out.push(-drag_span)
+        } else if fi > ti && i >= ti && i < fi {
+            out.push(drag_span)
+        } else {
+            out.push(0.0)
+        }
+    }
+}

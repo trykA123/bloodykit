@@ -1,0 +1,124 @@
+/// Motion-style `AnimatePresence` lifecycle keeping exiting items mounted until exit completes (`caps: []`).
+namespace bui_motion
+
+priv const NS_PER_MS_P: u64 = 1_000_000u64
+
+/// Mount lifecycle phase of an animated item (1 byte).
+@derive(Eq, Show, Copy)
+pub enum PresencePhase {
+    Entering
+    Present
+    Exiting
+    Removed
+}
+
+/// Lifecycle state tracking enter/exit durations with zero idle wakeups once `Present` or `Removed` (28 bytes).
+@derive(Eq, Show, Copy)
+pub struct PresenceState {
+    pub phase: PresencePhase
+    pub phase_start_ns: u64
+    pub enter_ns: u64
+    pub exit_ns: u64
+}
+
+priv fn ms_ns_safe(ms: u64) -> u64 {
+    if ms > std.u64.MAX / NS_PER_MS_P {
+        std.u64.MAX
+    } else {
+        ms * NS_PER_MS_P
+    }
+}
+
+/// Creates a newly mounted `PresenceState` starting in `Entering` (or `Present` if `enter_ms == 0`).
+pub fn PresenceState.new(enter_ms: u64, exit_ms: u64, now_ns: u64) -> PresenceState {
+    let en = ms_ns_safe(enter_ms)
+    let ex = ms_ns_safe(exit_ms)
+    PresenceState {
+        phase: if en == 0u64 { .Present } else { .Entering }
+        phase_start_ns: now_ns
+        enter_ns: en
+        exit_ns: ex
+    }
+}
+
+/// Transitions an item into `Exiting` (or immediately `Removed` under reduced motion or `exit_ns == 0`).
+pub fn PresenceState.request_exit(mut ps: PresenceState, now_ns: u64, reduced: bool) {
+    if ps.phase == .Removed || ps.phase == .Exiting {
+        return
+    }
+    if reduced || ps.exit_ns == 0u64 {
+        ps.phase = .Removed
+        ps.phase_start_ns = now_ns
+    } else {
+        ps.phase = .Exiting
+        ps.phase_start_ns = now_ns
+    }
+}
+
+/// Re-enters an item interruptibly even while exiting.
+pub fn PresenceState.request_enter(mut ps: PresenceState, now_ns: u64, reduced: bool) {
+    if ps.phase == .Present || ps.phase == .Entering {
+        return
+    }
+    if reduced || ps.enter_ns == 0u64 {
+        ps.phase = .Present
+        ps.phase_start_ns = now_ns
+    } else {
+        ps.phase = .Entering
+        ps.phase_start_ns = now_ns
+    }
+}
+
+/// Advances timed phase transitions at `now_ns` and returns the active `PresencePhase`.
+pub fn PresenceState.advance(mut ps: PresenceState, now_ns: u64, reduced: bool) -> PresencePhase {
+    match ps.phase {
+        .Entering => {
+            if reduced || now_ns >= ps.phase_start_ns && now_ns - ps.phase_start_ns >= ps.enter_ns {
+                ps.phase = .Present
+            }
+        }
+        .Exiting => {
+            if reduced || now_ns >= ps.phase_start_ns && now_ns - ps.phase_start_ns >= ps.exit_ns {
+                ps.phase = .Removed
+            }
+        }
+        _ => {}
+    }
+    ps.phase
+}
+
+/// Returns eased opacity in `[0.0, 1.0]` for the item's current phase.
+pub fn PresenceState.opacity(ps: PresenceState, now_ns: u64, reduced: bool) -> f32 {
+    match ps.phase {
+        .Present => 1.0
+        .Removed => 0.0
+        .Entering => {
+            if reduced || ps.enter_ns == 0u64 {
+                return 1.0
+            }
+            if now_ns <= ps.phase_start_ns {
+                return 0.0
+            }
+            let t = std.f32.clamp(((now_ns - ps.phase_start_ns).to_f64() / ps.enter_ns.to_f64()).to_f32(), 0.0, 1.0)
+            bui_tokens.ease_out_strong(t)
+        }
+        .Exiting => {
+            if reduced || ps.exit_ns == 0u64 {
+                return 0.0
+            }
+            if now_ns <= ps.phase_start_ns {
+                return 1.0
+            }
+            let t = std.f32.clamp(((now_ns - ps.phase_start_ns).to_f64() / ps.exit_ns.to_f64()).to_f32(), 0.0, 1.0)
+            1.0 - bui_tokens.ease_in_out_std(t)
+        }
+    }
+}
+
+/// Returns true while the item should stay mounted in the layout tree (`Entering`, `Present`, or `Exiting`).
+pub fn PresenceState.is_mounted(ps: PresenceState) -> bool {
+    match ps.phase {
+        .Removed => false
+        _ => true
+    }
+}

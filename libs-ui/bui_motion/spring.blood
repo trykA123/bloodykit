@@ -1,0 +1,243 @@
+/// Exact closed-form damped harmonic oscillator evaluated at absolute elapsed time (`caps: []`).
+/// Frame-rate independent across 30/60/120/144 Hz with exact `(pos, vel)` carry-over on retarget.
+namespace bui_motion
+
+priv const NS_PER_SEC_F64: f64 = 1_000_000_000.0
+priv const MAX_EVAL_SEC: f32 = 30.0
+priv const CRIT_BAND: f32 = 0.0001
+priv const MIN_OMEGA: f32 = 0.0001
+
+/// Interruptible closed-form 1D spring anchored at `t_start_ns` (40 bytes).
+@derive(Eq, Show, Copy)
+pub struct ClosedSpring {
+    pub spec: bui_tokens.SpringSpec
+    pub x0: f32
+    pub v0: f32
+    pub target: f32
+    pub t_start_ns: u64
+    pub settled: bool
+}
+
+priv fn finite_or(x: f32, fallback: f32) -> f32 {
+    if x.is_nan() || !x.is_finite() {
+        fallback
+    } else {
+        x
+    }
+}
+
+priv fn elapsed_sec(t_start_ns: u64, now_ns: u64) -> f32 {
+    if now_ns <= t_start_ns {
+        return 0.0
+    }
+    let dt_ns = now_ns - t_start_ns
+    let sec = dt_ns.to_f64() / NS_PER_SEC_F64
+    if sec >= MAX_EVAL_SEC.to_f64() {
+        MAX_EVAL_SEC
+    } else {
+        sec.to_f32()
+    }
+}
+
+priv fn within_rest(pos: f32, vel: f32, target: f32) -> bool {
+    (target - pos).abs() <= bui_tokens.SPRING_SETTLE_POS_PX &&
+        vel.abs() <= bui_tokens.SPRING_SETTLE_VEL_PX_S
+}
+
+/// Converts mechanical `(stiffness, damping, mass)` to `bui_tokens.SpringSpec`.
+pub fn spring_from_stiffness_damping(stiffness: f32, damping: f32, mass: f32) -> bui_tokens.SpringSpec {
+    let k = std.f32.max(finite_or(stiffness, 300.0), 0.0)
+    let m = std.f32.max(finite_or(mass, 1.0), 0.0001)
+    let c = std.f32.max(finite_or(damping, 0.0), 0.0)
+    let denom = 2.0 * std.f32.sqrt(k * m)
+    let zeta = if denom > 0.00001 { c / denom } else { 1.0 }
+    bui_tokens.SpringSpec { stiffness: k, damping_ratio: zeta, mass: m }
+}
+
+/// Converts legacy SwiftUI `(response_sec, damping_fraction)` to `bui_tokens.SpringSpec`.
+pub fn spring_from_response(response_sec: f32, damping_fraction: f32) -> bui_tokens.SpringSpec {
+    let r = std.f32.clamp(finite_or(response_sec, 0.42), 0.01, 100.0)
+    let z = std.f32.max(finite_or(damping_fraction, 1.0), 0.0)
+    let omega = std.f32.TAU / r
+    bui_tokens.SpringSpec { stiffness: omega * omega, damping_ratio: z, mass: 1.0 }
+}
+
+/// Creates a resting `ClosedSpring` at `pos` with zero velocity.
+pub fn ClosedSpring.at(pos: f32, spec: bui_tokens.SpringSpec, now_ns: u64) -> ClosedSpring {
+    let p = finite_or(pos, 0.0)
+    ClosedSpring {
+        spec
+        x0: p
+        v0: 0.0
+        target: p
+        t_start_ns: now_ns
+        settled: true
+    }
+}
+
+/// Creates a `ClosedSpring` starting at `pos` (zero velocity) moving toward `target`.
+pub fn ClosedSpring.to_target(
+    pos: f32
+    target: f32
+    spec: bui_tokens.SpringSpec
+    now_ns: u64
+    reduced: bool
+) -> ClosedSpring {
+    let p = finite_or(pos, 0.0)
+    let tg = finite_or(target, p)
+    if reduced || within_rest(p, 0.0, tg) {
+        ClosedSpring.at(tg, spec, now_ns)
+    } else {
+        ClosedSpring {
+            spec
+            x0: p
+            v0: 0.0
+            target: tg
+            t_start_ns: now_ns
+            settled: false
+        }
+    }
+}
+
+priv fn eval_analytic(s: ClosedSpring, t: f32) -> (f32, f32) {
+    if t <= 0.0 {
+        return (s.x0, s.v0)
+    }
+    if t >= MAX_EVAL_SEC {
+        return (s.target, 0.0)
+    }
+    let k = std.f32.max(finite_or(s.spec.stiffness, 0.0), 0.0)
+    let m = std.f32.max(finite_or(s.spec.mass, 1.0), 0.0001)
+    let zeta = std.f32.max(finite_or(s.spec.damping_ratio, 1.0), 0.0)
+    if k <= 0.0 {
+        return (s.target, 0.0)
+    }
+    let omega0 = std.f32.sqrt(k / m)
+    if omega0 < MIN_OMEGA {
+        return (s.target, 0.0)
+    }
+    let x = s.x0 - s.target
+    let v = s.v0
+
+    if zeta < 1.0 - CRIT_BAND {
+        // Underdamped branch: complex conjugate roots, factored to avoid cancellation near zeta = 1.
+        let wd = omega0 * std.f32.sqrt((1.0 - zeta) * (1.0 + zeta))
+        let decay = zeta * omega0
+        let c1 = x
+        let c2 = (v + decay * x) / wd
+        let env = std.f32.exp(-decay * t)
+        let (sin_t, cos_t) = std.f32.sin_cos(wd * t)
+        let pos = s.target + env * (c1 * cos_t + c2 * sin_t)
+        let vel = env * ((c2 * wd - c1 * decay) * cos_t - (c1 * wd + c2 * decay) * sin_t)
+        (finite_or(pos, s.target), finite_or(vel, 0.0))
+    } else if zeta <= 1.0 + CRIT_BAND {
+        // Critically damped branch: repeated real root -omega0.
+        let c1 = x
+        let c2 = v + omega0 * x
+        let env = std.f32.exp(-omega0 * t)
+        let inner = c1 + c2 * t
+        let pos = s.target + env * inner
+        let vel = env * (c2 - omega0 * inner)
+        (finite_or(pos, s.target), finite_or(vel, 0.0))
+    } else {
+        // Overdamped branch: distinct negative real roots r1 > r2, rationalized to avoid cancellation at large zeta.
+        let disc = std.f32.sqrt((zeta - 1.0) * (zeta + 1.0))
+        let zp = zeta + disc
+        let r1 = -omega0 / zp
+        let r2 = -omega0 * zp
+        let denom = 2.0 * omega0 * disc
+        let c1 = (v - r2 * x) / denom
+        let c2 = (r1 * x - v) / denom
+        let e1 = std.f32.exp(r1 * t)
+        let e2 = std.f32.exp(r2 * t)
+        let pos = s.target + c1 * e1 + c2 * e2
+        let vel = c1 * r1 * e1 + c2 * r2 * e2
+        (finite_or(pos, s.target), finite_or(vel, 0.0))
+    }
+}
+
+/// Evaluates exact `(pos, vel)` at `now_ns` without snapping to target at rest thresholds.
+pub fn ClosedSpring.eval_raw(s: ClosedSpring, now_ns: u64) -> (f32, f32) {
+    if s.settled {
+        return (s.target, 0.0)
+    }
+    eval_analytic(s, elapsed_sec(s.t_start_ns, now_ns))
+}
+
+/// Evaluates exact `(pos, vel)` at `now_ns`, snapping cleanly to `(target, 0.0)` once settled.
+pub fn ClosedSpring.eval(s: ClosedSpring, now_ns: u64) -> (f32, f32) {
+    if s.settled {
+        return (s.target, 0.0)
+    }
+    let t = elapsed_sec(s.t_start_ns, now_ns)
+    let (pos, vel) = eval_analytic(s, t)
+    if t > 0.0 && within_rest(pos, vel, s.target) {
+        (s.target, 0.0)
+    } else {
+        (pos, vel)
+    }
+}
+
+/// Returns true iff the spring is within House rest thresholds at `now_ns` (zero idle frames).
+pub fn ClosedSpring.is_settled(s: ClosedSpring, now_ns: u64) -> bool {
+    if s.settled {
+        return true
+    }
+    let t = elapsed_sec(s.t_start_ns, now_ns)
+    if t >= MAX_EVAL_SEC {
+        return true
+    }
+    let (pos, vel) = eval_analytic(s, t)
+    within_rest(pos, vel, s.target)
+}
+
+/// Redirects the spring to `next_target` at `now_ns` while preserving EXACT `(pos, vel)`.
+/// Under `reduced` motion, snaps immediately to `next_target` with zero velocity.
+pub fn ClosedSpring.retarget(mut s: ClosedSpring, next_target: f32, now_ns: u64, reduced: bool) {
+    let tg = finite_or(next_target, s.target)
+    if reduced {
+        s.x0 = tg
+        s.v0 = 0.0
+        s.target = tg
+        s.t_start_ns = now_ns
+        s.settled = true
+        return
+    }
+    let (cur_pos, cur_vel) = s.eval_raw(now_ns)
+    s.x0 = cur_pos
+    s.v0 = cur_vel
+    s.target = tg
+    s.t_start_ns = now_ns
+    s.settled = within_rest(cur_pos, cur_vel, tg)
+    if s.settled {
+        s.x0 = tg
+        s.v0 = 0.0
+    }
+}
+
+/// Swaps the spring's physical parameters at `now_ns` while preserving exact `(pos, vel)`.
+pub fn ClosedSpring.with_spec(mut s: ClosedSpring, next_spec: bui_tokens.SpringSpec, now_ns: u64) {
+    let (cur_pos, cur_vel) = s.eval_raw(now_ns)
+    s.spec = next_spec
+    s.x0 = cur_pos
+    s.v0 = cur_vel
+    s.t_start_ns = now_ns
+    s.settled = within_rest(cur_pos, cur_vel, s.target)
+    if s.settled {
+        s.x0 = s.target
+        s.v0 = 0.0
+    }
+}
+
+/// Freezes the spring into its resting state once `is_settled(now_ns)` becomes true.
+pub fn ClosedSpring.settle_if_done(mut s: ClosedSpring, now_ns: u64) -> bool {
+    if s.is_settled(now_ns) {
+        s.x0 = s.target
+        s.v0 = 0.0
+        s.t_start_ns = now_ns
+        s.settled = true
+        false
+    } else {
+        true
+    }
+}

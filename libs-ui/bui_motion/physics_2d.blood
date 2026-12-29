@@ -1,0 +1,151 @@
+/// GSAP-style `Physics2D` and `PhysicsProps` kinematics with exact closed-form drag (`caps: []`).
+namespace bui_motion
+
+/// 2D projectile kinematics configuration (`36` bytes).
+@derive(Eq, Show, Copy)
+pub struct Physics2DConfig {
+    pub x0: f32
+    pub y0: f32
+    pub velocity: f32
+    pub angle_deg: f32
+    pub gravity: f32
+    pub acceleration: f32
+    pub accel_angle_deg: f32
+    pub friction: f32
+    pub wind_x: f32
+}
+
+/// Evaluated 2D position and velocity state (`16` bytes).
+@derive(Eq, Show, Copy)
+pub struct PhysicsSample2D {
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+}
+
+/// 1D scalar property kinematics configuration (`16` bytes).
+@derive(Eq, Show, Copy)
+pub struct PhysicsPropsConfig {
+    pub x0: f32
+    pub velocity: f32
+    pub acceleration: f32
+    pub friction: f32
+}
+
+/// Evaluated 1D scalar position and velocity state (`8` bytes).
+@derive(Eq, Show, Copy)
+pub struct PhysicsPropsState {
+    pub value: f32
+    pub velocity: f32
+}
+
+priv fn axis_sample_closed(x0: f32, v0: f32, accel: f32, fric: f32, t: f32) -> (f32, f32) {
+    if fric <= 0.000001 || t <= 0.0 {
+        let x = x0 + v0 * t + 0.5 * accel * t * t
+        let v = v0 + accel * t
+        (x, v)
+    } else {
+        let u = fric * t
+        if u < 0.05 {
+            // 4th-order Taylor series avoids catastrophic cancellation in (t - (1 - exp(-u))/fric)/fric for small u.
+            let phi1 = 1.0 - u * (0.5 - u * ((1.0 / 6.0) - u * (1.0 / 24.0)))
+            let phi2 = 0.5 - u * ((1.0 / 6.0) - u * ((1.0 / 24.0) - u * (1.0 / 120.0)))
+            let e = 1.0 - u * phi1
+            let v = v0 * e + accel * t * phi1
+            let x = x0 + v0 * t * phi1 + accel * t * t * phi2
+            (x, v)
+        } else {
+            let e = std.f32.exp(-u)
+            let one_minus_e = 1.0 - e
+            let inv_f = 1.0 / fric
+            let v = v0 * e + accel * inv_f * one_minus_e
+            let x = x0 + v0 * inv_f * one_minus_e + accel * inv_f * (t - inv_f * one_minus_e)
+            (x, v)
+        }
+    }
+}
+
+priv fn axis_step_dt(x: f32, v: f32, accel: f32, fric: f32, dt: f32) -> (f32, f32) {
+    axis_sample_closed(x, v, accel, fric, dt)
+}
+
+/// Evaluates closed-form 2D trajectory at `t_sec` seconds (supports gravity, wind, acceleration, and linear friction).
+pub fn Physics2DConfig.sample_at(cfg: Physics2DConfig, t_sec: f32) -> PhysicsSample2D {
+    let t = std.f32.max(finite_or(t_sec, 0.0), 0.0)
+    let deg_to_rad = std.f32.PI / 180.0
+    let ang = finite_or(cfg.angle_deg, 0.0) * deg_to_rad
+    let vel = finite_or(cfg.velocity, 0.0)
+    let (sin_ang, cos_ang) = std.f32.sin_cos(ang)
+    let vx0 = vel * cos_ang
+    let vy0 = vel * sin_ang
+
+    let a_ang = finite_or(cfg.accel_angle_deg, 0.0) * deg_to_rad
+    let acc = finite_or(cfg.acceleration, 0.0)
+    let (sin_a, cos_a) = std.f32.sin_cos(a_ang)
+    let ax = acc * cos_a + finite_or(cfg.wind_x, 0.0)
+    let ay = acc * sin_a + finite_or(cfg.gravity, 0.0)
+    let fric = std.f32.clamp(finite_or(cfg.friction, 0.0), 0.0, 20.0)
+
+    let (x, vx) = axis_sample_closed(finite_or(cfg.x0, 0.0), vx0, ax, fric, t)
+    let (y, vy) = axis_sample_closed(finite_or(cfg.y0, 0.0), vy0, ay, fric, t)
+    PhysicsSample2D { x, y, vx, vy }
+}
+
+/// Advances a live 2D particle state by `dt_sec` (clamped to `MAX_STEP_DT_SEC`).
+pub fn Physics2DConfig.step_dt(
+    cfg: Physics2DConfig
+    mut st: PhysicsSample2D
+    dt_sec: f32
+) {
+    let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+        std.f32.min(dt_sec, bui_tokens.MAX_STEP_DT_SEC)
+    } else {
+        return
+    }
+    let deg_to_rad = std.f32.PI / 180.0
+    let a_ang = finite_or(cfg.accel_angle_deg, 0.0) * deg_to_rad
+    let acc = finite_or(cfg.acceleration, 0.0)
+    let (sin_a, cos_a) = std.f32.sin_cos(a_ang)
+    let ax = acc * cos_a + finite_or(cfg.wind_x, 0.0)
+    let ay = acc * sin_a + finite_or(cfg.gravity, 0.0)
+    let fric = std.f32.clamp(finite_or(cfg.friction, 0.0), 0.0, 20.0)
+
+    let (nx, nvx) = axis_step_dt(finite_or(st.x, 0.0), finite_or(st.vx, 0.0), ax, fric, dt)
+    let (ny, nvy) = axis_step_dt(finite_or(st.y, 0.0), finite_or(st.vy, 0.0), ay, fric, dt)
+    st.x = nx
+    st.y = ny
+    st.vx = nvx
+    st.vy = nvy
+}
+
+/// Evaluates closed-form 1D scalar kinematics at `t_sec` seconds.
+pub fn PhysicsPropsConfig.sample_at(cfg: PhysicsPropsConfig, t_sec: f32) -> PhysicsPropsState {
+    let t = std.f32.max(finite_or(t_sec, 0.0), 0.0)
+    let fric = std.f32.clamp(finite_or(cfg.friction, 0.0), 0.0, 20.0)
+    let (v, vel) = axis_sample_closed(
+        finite_or(cfg.x0, 0.0)
+        finite_or(cfg.velocity, 0.0)
+        finite_or(cfg.acceleration, 0.0)
+        fric
+        t
+    )
+    PhysicsPropsState { value: v, velocity: vel }
+}
+
+/// Advances a live 1D `PhysicsPropsState` by `dt_sec`.
+pub fn PhysicsPropsConfig.step_dt(
+    cfg: PhysicsPropsConfig
+    mut st: PhysicsPropsState
+    dt_sec: f32
+) {
+    let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+        std.f32.min(dt_sec, bui_tokens.MAX_STEP_DT_SEC)
+    } else {
+        return
+    }
+    let fric = std.f32.clamp(finite_or(cfg.friction, 0.0), 0.0, 20.0)
+    let (nv, nvel) = axis_step_dt(st.value, st.velocity, finite_or(cfg.acceleration, 0.0), fric, dt)
+    st.value = nv
+    st.velocity = nvel
+}

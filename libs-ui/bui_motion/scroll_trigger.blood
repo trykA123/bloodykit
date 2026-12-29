@@ -1,0 +1,139 @@
+/// GSAP-style `ScrollTrigger` with smoothed `scrub`, `pin` state, `snap` points, and `toggle_actions` (`caps: []`).
+namespace bui_motion
+
+/// Playback action emitted when crossing `start_y` or `end_y` boundaries (1 byte).
+@derive(Eq, Show, Copy)
+pub enum ToggleAction {
+    None
+    Play
+    Pause
+    Resume
+    Reverse
+    Reset
+    Complete
+}
+
+/// Current pin state across `[start_y, end_y]` (1 byte).
+@derive(Eq, Show, Copy)
+pub enum PinMode {
+    Unpinned
+    Pinned
+    PastEnd
+}
+
+/// Four boundary callbacks mirroring GSAP `toggleActions: "onEnter onLeave onEnterBack onLeaveBack"` (4 bytes).
+@derive(Eq, Show, Copy)
+pub struct TriggerActions {
+    pub on_enter: ToggleAction
+    pub on_leave: ToggleAction
+    pub on_enter_back: ToggleAction
+    pub on_leave_back: ToggleAction
+}
+
+/// Stateful scroll trigger combining smoothed `scrub` (`damp_exp`), `pin`, and `toggle_actions` (28 bytes).
+@derive(Eq, Show, Copy)
+pub struct ScrollTriggerState {
+    pub raw_progress: f32
+    pub scrub_progress: f32
+    pub pin_mode: PinMode
+    pub pin_offset_px: f32
+    pub was_inside: bool
+    pub playing: bool
+    pub reversed: bool
+    pub progress_tau_sec: f32
+}
+
+/// Default actions mirroring GSAP `"play none none reverse"`.
+pub fn TriggerActions.standard() -> TriggerActions {
+    TriggerActions {
+        on_enter: .Play
+        on_leave: .None
+        on_enter_back: .None
+        on_leave_back: .Reverse
+    }
+}
+
+/// Creates a resting `ScrollTriggerState` with exponential scrub time constant `tau_sec`.
+pub fn ScrollTriggerState.new(tau_sec: f32) -> ScrollTriggerState {
+    let tau = std.f32.clamp(finite_or(tau_sec, 0.08), 0.0, 2.0)
+    ScrollTriggerState {
+        raw_progress: 0.0
+        scrub_progress: 0.0
+        pin_mode: .Unpinned
+        pin_offset_px: 0.0
+        was_inside: false
+        playing: false
+        reversed: false
+        progress_tau_sec: tau
+    }
+}
+
+/// Updates trigger state for `scroll_y` across `[start_y, end_y]` and returns any fired `ToggleAction`.
+pub fn ScrollTriggerState.update(
+    mut st: ScrollTriggerState
+    scroll_y: f32
+    start_y: f32
+    end_y: f32
+    dt_sec: f32
+    actions: TriggerActions
+    reduced: bool
+) -> ToggleAction {
+    let sy = finite_or(scroll_y, 0.0)
+    let a = finite_or(start_y, 0.0)
+    let b = std.f32.max(finite_or(end_y, a), a)
+    let prev_pin = st.pin_mode
+    let raw = scroll_progress(sy, a, b)
+    st.raw_progress = raw
+
+    if reduced || st.progress_tau_sec <= 0.0001 {
+        st.scrub_progress = raw
+    } else {
+        st.scrub_progress = damp_exp(st.scrub_progress, raw, dt_sec, st.progress_tau_sec)
+        if (st.scrub_progress - raw).abs() <= 0.0005 {
+            st.scrub_progress = raw
+        }
+    }
+
+    st.pin_offset_px = pinned_offset(sy, a, b)
+    st.pin_mode = if sy < a {
+        .Unpinned
+    } else if sy <= b {
+        .Pinned
+    } else {
+        .PastEnd
+    }
+
+    let inside = sy >= a && sy <= b
+    let fired = if !st.was_inside && inside {
+        if prev_pin == .PastEnd {
+            actions.on_enter_back
+        } else {
+            actions.on_enter
+        }
+    } else if st.was_inside && !inside {
+        if sy > b {
+            actions.on_leave
+        } else {
+            actions.on_leave_back
+        }
+    } else {
+        .None
+    }
+    st.was_inside = inside
+
+    match fired {
+        .Play => { st.playing = true; st.reversed = false }
+        .Pause => { st.playing = false }
+        .Resume => { st.playing = true }
+        .Reverse => { st.playing = true; st.reversed = true }
+        .Reset => { st.playing = false; st.reversed = false; st.scrub_progress = 0.0 }
+        .Complete => { st.playing = false; st.reversed = false; st.scrub_progress = 1.0 }
+        .None => {}
+    }
+    fired
+}
+
+/// Snaps the trigger's current `raw_progress` to the nearest normalized point in `snaps`.
+pub fn ScrollTriggerState.snap_target(st: ScrollTriggerState, snaps: [f32]) -> f32 {
+    nearest_snap(st.raw_progress, snaps)
+}

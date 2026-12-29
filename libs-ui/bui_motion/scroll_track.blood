@@ -1,0 +1,217 @@
+/// Scroll-linked progress, pin, parallax, one-shot reveal latch, and swipe-to-dismiss state machine (`caps: []`).
+namespace bui_motion
+
+/// Normalizes `scroll_y` across `[start_y, end_y]` to clamped `[0.0, 1.0]`.
+pub fn scroll_progress(scroll_y: f32, start_y: f32, end_y: f32) -> f32 {
+    let sy = finite_or(scroll_y, 0.0)
+    let a = finite_or(start_y, 0.0)
+    let b = finite_or(end_y, a)
+    if b <= a {
+        return if sy >= b { 1.0 } else { 0.0 }
+    }
+    std.f32.clamp((sy - a) / (b - a), 0.0, 1.0)
+}
+
+/// Returns vertical offset keeping a sticky/pinned element anchored across `[start_y, end_y]`.
+pub fn pinned_offset(scroll_y: f32, start_y: f32, end_y: f32) -> f32 {
+    let sy = finite_or(scroll_y, 0.0)
+    let a = finite_or(start_y, 0.0)
+    let b = std.f32.max(finite_or(end_y, a), a)
+    std.f32.clamp(sy - a, 0.0, b - a)
+}
+
+/// Computes centered parallax displacement for `progress` in `[0.0, 1.0]`.
+pub fn parallax_offset(progress: f32, factor: f32, span: f32) -> f32 {
+    let p = std.f32.clamp(finite_or(progress, 0.5), 0.0, 1.0)
+    let f = finite_or(factor, 0.0)
+    let s = finite_or(span, 0.0)
+    (p - 0.5) * s * f
+}
+
+/// One-shot scroll reveal latch that fires once when visibility crosses `threshold` (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct RevealLatch {
+    pub revealed: bool
+    pub enter_ns: u64
+    pub threshold: f32
+}
+
+/// Creates an unarmed `RevealLatch` triggered once visibility reaches `threshold` (clamped `[0.0, 1.0]`).
+pub fn RevealLatch.new(threshold: f32) -> RevealLatch {
+    RevealLatch {
+        revealed: false
+        enter_ns: 0u64
+        threshold: std.f32.clamp(finite_or(threshold, 0.15), 0.0, 1.0)
+    }
+}
+
+/// Updates latch with current viewport `visibility` in `[0.0, 1.0]`.
+/// Returns `true` strictly once on the frame the latch trips (never re-triggers or jitters).
+pub fn RevealLatch.update(mut l: RevealLatch, visibility: f32, now_ns: u64) -> bool {
+    if l.revealed {
+        return false
+    }
+    let vis = finite_or(visibility, 0.0)
+    if vis >= l.threshold {
+        l.revealed = true
+        l.enter_ns = now_ns
+        true
+    } else {
+        false
+    }
+}
+
+/// Computes eased reveal progress in `[0.0, 1.0]` (`0.0` before entering, `1.0` immediately under reduced motion).
+pub fn RevealLatch.progress(l: RevealLatch, now_ns: u64, duration_ms: u64, reduced: bool) -> f32 {
+    if !l.revealed {
+        return 0.0
+    }
+    if reduced {
+        return 1.0
+    }
+    let raw = bui_tokens.FrameClock.progress(l.enter_ns, now_ns, duration_ms, false)
+    bui_tokens.ease_out_strong(raw)
+}
+
+/// State of a horizontal swipe-to-dismiss card interaction (1 byte).
+@derive(Eq, Show, Copy)
+pub enum SwipeOutcome {
+    Idle
+    Dragging
+    Dismissed
+    Returning
+}
+
+/// Horizontal swipe-to-dismiss coordinator combining drag velocity projection and `ClosedSpring` return (56 bytes).
+@derive(Eq, Show, Copy)
+pub struct SwipeDismiss {
+    pub offset: ClosedSpring
+    pub threshold_px: f32
+    pub dismiss_target_px: f32
+    pub decel_rate: f32
+    pub dragging: bool
+    pub dismissed: bool
+}
+
+/// Creates a resting `SwipeDismiss` state machine.
+pub fn SwipeDismiss.new(
+    threshold_px: f32
+    dismiss_target_px: f32
+    spec: bui_tokens.SpringSpec
+    now_ns: u64
+) -> SwipeDismiss {
+    let th = std.f32.max(finite_or(threshold_px, 96.0), 12.0)
+    let tgt = std.f32.max(finite_or(dismiss_target_px, 360.0), th)
+    SwipeDismiss {
+        offset: ClosedSpring.at(0.0, spec, now_ns)
+        threshold_px: th
+        dismiss_target_px: tgt
+        decel_rate: DECEL_FAST
+        dragging: false
+        dismissed: false
+    }
+}
+
+/// Begins tracking a swipe gesture at `now_ns`.
+pub fn SwipeDismiss.begin(mut s: SwipeDismiss, now_ns: u64) {
+    if s.dismissed {
+        return
+    }
+    s.dragging = true
+    s.offset.t_start_ns = now_ns
+    s.offset.settled = false
+}
+
+/// Updates live drag offset and pointer velocity during an active gesture.
+pub fn SwipeDismiss.drag(mut s: SwipeDismiss, offset_px: f32, vel_px_s: f32, now_ns: u64) {
+    if s.dismissed {
+        return
+    }
+    let ox = finite_or(offset_px, 0.0)
+    let vx = finite_or(vel_px_s, 0.0)
+    s.dragging = true
+    s.offset.x0 = ox
+    s.offset.v0 = vx
+    s.offset.target = ox
+    s.offset.t_start_ns = now_ns
+    s.offset.settled = false
+}
+
+/// Ends a drag, committing dismiss via `project_decel` when past threshold or flicked.
+/// Returns `true` when dismiss is committed and `false` when snapping back to rest.
+pub fn SwipeDismiss.release(
+    mut s: SwipeDismiss
+    offset_px: f32
+    vel_px_s: f32
+    now_ns: u64
+    reduced: bool
+) -> bool {
+    if s.dismissed {
+        return true
+    }
+    s.dragging = false
+    let ox = finite_or(offset_px, 0.0)
+    let vx = finite_or(vel_px_s, 0.0)
+    let proj = project_decel(ox, vx, s.decel_rate)
+    let commit = ox.abs() >= s.threshold_px || proj.abs() >= s.threshold_px * 1.4
+    let sign: f32 = if proj < 0.0 || (proj == 0.0 && ox < 0.0) { -1.0 } else { 1.0 }
+    if commit {
+        s.dismissed = true
+        let target = sign * s.dismiss_target_px
+        if reduced {
+            s.offset.retarget(target, now_ns, true)
+        } else {
+            s.offset.x0 = ox
+            s.offset.v0 = vx
+            s.offset.target = target
+            s.offset.t_start_ns = now_ns
+            s.offset.settled = false
+        }
+        true
+    } else {
+        if reduced {
+            s.offset.retarget(0.0, now_ns, true)
+        } else {
+            s.offset.x0 = ox
+            s.offset.v0 = vx
+            s.offset.target = 0.0
+            s.offset.t_start_ns = now_ns
+            s.offset.settled = false
+        }
+        false
+    }
+}
+
+/// Evaluates current horizontal offset in pixels at `now_ns`.
+pub fn SwipeDismiss.eval(s: SwipeDismiss, now_ns: u64) -> f32 {
+    if s.dragging {
+        return s.offset.x0
+    }
+    let (pos, _) = s.offset.eval(now_ns)
+    pos
+}
+
+/// Returns current lifecycle outcome of `s` at `now_ns`.
+pub fn SwipeDismiss.outcome(s: SwipeDismiss, now_ns: u64) -> SwipeOutcome {
+    if s.dismissed {
+        .Dismissed
+    } else if s.dragging {
+        .Dragging
+    } else if !s.offset.is_settled(now_ns) {
+        .Returning
+    } else {
+        .Idle
+    }
+}
+
+/// Returns true while a drag or post-release spring is active.
+pub fn SwipeDismiss.is_active(s: SwipeDismiss, now_ns: u64) -> bool {
+    s.dragging || !s.offset.is_settled(now_ns)
+}
+
+/// Resets a dismissed or active swipe card cleanly back to rest at `0.0`.
+pub fn SwipeDismiss.reset(mut s: SwipeDismiss, now_ns: u64) {
+    s.dragging = false
+    s.dismissed = false
+    s.offset = ClosedSpring.at(0.0, s.offset.spec, now_ns)
+}

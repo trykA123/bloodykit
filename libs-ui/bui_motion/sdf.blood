@@ -1,0 +1,153 @@
+/// Inigo Quilez 2D signed-distance primitives, smooth minimums, and deterministic value/fBM noise (`caps: []`).
+namespace bui_motion
+
+priv const MIN_K: f32 = 0.00001
+priv const INV_U32_MAX_F32: f32 = 1.0 / 4294967295.0
+
+/// Signed distance to a rounded box centered at origin with half-extents `(hx, hy)` and corner radius `r`.
+pub fn sdf_round_box(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let x = finite_or(px, 0.0).abs()
+    let y = finite_or(py, 0.0).abs()
+    let bx = std.f32.max(finite_or(hx, 0.0), 0.0)
+    let by = std.f32.max(finite_or(hy, 0.0), 0.0)
+    let cr = std.f32.clamp(finite_or(r, 0.0), 0.0, std.f32.min(bx, by))
+    let qx = x - bx + cr
+    let qy = y - by + cr
+    let outside = std.f32.hypot(std.f32.max(qx, 0.0), std.f32.max(qy, 0.0))
+    let inside = std.f32.min(std.f32.max(qx, qy), 0.0)
+    outside + inside - cr
+}
+
+/// Signed distance to a 2D capsule between endpoints `(ax, ay)` and `(bx, by)` with radius `r`.
+pub fn sdf_capsule(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let pax = finite_or(px - ax, 0.0)
+    let pay = finite_or(py - ay, 0.0)
+    let bax = finite_or(bx - ax, 0.0)
+    let bay = finite_or(by - ay, 0.0)
+    let denom = bax * bax + bay * bay
+    let h = if denom > 0.0000001 {
+        std.f32.clamp((pax * bax + pay * bay) / denom, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let dx = pax - bax * h
+    let dy = pay - bay * h
+    std.f32.hypot(dx, dy) - std.f32.max(finite_or(r, 0.0), 0.0)
+}
+
+/// Quadratic polynomial smooth minimum (C1 continuous, Inigo Quilez).
+/// Falls back cleanly to `min(a, b)` when `k <= 0`.
+pub fn sdf_smin_poly(a: f32, b: f32, k: f32) -> f32 {
+    let fa = finite_or(a, 0.0)
+    let fb = finite_or(b, 0.0)
+    if !k.is_finite() || k <= MIN_K {
+        return std.f32.min(fa, fb)
+    }
+    let kk = k * 4.0
+    let h = std.f32.max(kk - (fa - fb).abs(), 0.0) / kk
+    std.f32.min(fa, fb) - h * h * kk * 0.25
+}
+
+/// Cubic polynomial smooth minimum (C2 continuous, Inigo Quilez).
+/// Falls back cleanly to `min(a, b)` when `k <= 0`.
+pub fn sdf_smin_cubic(a: f32, b: f32, k: f32) -> f32 {
+    let fa = finite_or(a, 0.0)
+    let fb = finite_or(b, 0.0)
+    if !k.is_finite() || k <= MIN_K {
+        return std.f32.min(fa, fb)
+    }
+    let kk = k * 6.0
+    let h = std.f32.max(kk - (fa - fb).abs(), 0.0) / kk
+    std.f32.min(fa, fb) - h * h * h * kk * (1.0 / 6.0)
+}
+
+/// Exponential order-independent smooth minimum (Inigo Quilez).
+/// Shifts by `m = min(a, b)` for numerical stability; falls back to `min(a, b)` when `k <= 0`.
+pub fn sdf_smin_exp(a: f32, b: f32, k: f32) -> f32 {
+    let fa = finite_or(a, 0.0)
+    let fb = finite_or(b, 0.0)
+    if !k.is_finite() || k <= MIN_K {
+        return std.f32.min(fa, fb)
+    }
+    let m = std.f32.min(fa, fb)
+    let res = std.f32.exp(-k * (fa - m)) + std.f32.exp(-k * (fb - m))
+    m - std.f32.ln(std.f32.max(res, 0.00001)) / k
+}
+
+@overflow(wrap)
+priv fn hash_lattice(ix: u32, iy: u32, seed: u32) -> u32 {
+    let h: u32 = ix * 374761393u32 + iy * 668265263u32 + seed * 1442695041u32
+    h = (h ^ (h >> 13)) * 1274126177u32
+    h ^ (h >> 16)
+}
+
+@overflow(wrap)
+priv fn inc_u32(x: u32) -> u32 {
+    x + 1u32
+}
+
+priv fn fade_quintic(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// Deterministic 2D lattice value noise in `[0.0, 1.0]` with quintic Hermite smoothing.
+/// Uses integer hashing only so CPU and GPU implementations match cleanly without `sin` drift.
+pub fn noise_value_2d(x: f32, y: f32, seed: u32) -> f32 {
+    let fx = finite_or(x, 0.0)
+    let fy = finite_or(y, 0.0)
+    let x0_f = std.f32.floor(fx)
+    let y0_f = std.f32.floor(fy)
+    let ix = x0_f.to_i32_sat().to_u32()
+    let iy = y0_f.to_i32_sat().to_u32()
+    let ix1 = inc_u32(ix)
+    let iy1 = inc_u32(iy)
+    let tx = fade_quintic(std.f32.clamp(fx - x0_f, 0.0, 1.0))
+    let ty = fade_quintic(std.f32.clamp(fy - y0_f, 0.0, 1.0))
+
+    let v00 = hash_lattice(ix, iy, seed).to_f32() * INV_U32_MAX_F32
+    let v10 = hash_lattice(ix1, iy, seed).to_f32() * INV_U32_MAX_F32
+    let v01 = hash_lattice(ix, iy1, seed).to_f32() * INV_U32_MAX_F32
+    let v11 = hash_lattice(ix1, iy1, seed).to_f32() * INV_U32_MAX_F32
+
+    let top = v00 + (v10 - v00) * tx
+    let bot = v01 + (v11 - v01) * tx
+    top + (bot - top) * ty
+}
+
+@overflow(wrap)
+priv fn wrap_oct_seed(seed: u32, octave: u32) -> u32 {
+    seed ^ (octave * 0x9e37_79b9u32)
+}
+
+/// Deterministic 2D fractional Brownian motion (fBM) noise normalized to `[0.0, 1.0]`.
+/// `octaves` is clamped to `[1, 8]`.
+pub fn noise_fbm_2d(
+    x: f32
+    y: f32
+    octaves: u32
+    lacunarity: f32
+    gain: f32
+    seed: u32
+) -> f32 {
+    let n_oct = if octaves == 0u32 {
+        1u32
+    } else if octaves > 8u32 {
+        8u32
+    } else {
+        octaves
+    }
+    let lac = std.f32.clamp(finite_or(lacunarity, 2.0), 1.0, 4.0)
+    let g = std.f32.clamp(finite_or(gain, 0.5), 0.05, 0.95)
+    let freq: f32 = 1.0
+    let amp: f32 = 1.0
+    let sum: f32 = 0.0
+    let norm: f32 = 0.0
+    for i in 0..n_oct {
+        let oct_seed = wrap_oct_seed(seed, i)
+        sum += noise_value_2d(x * freq, y * freq, oct_seed) * amp
+        norm += amp
+        freq *= lac
+        amp *= g
+    }
+    if norm > 0.0 { sum / norm } else { 0.0 }
+}

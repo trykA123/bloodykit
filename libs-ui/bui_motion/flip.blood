@@ -1,0 +1,94 @@
+/// FLIP layout projection deltas and inverse scale correction for rounded corners, borders, and shadows (`caps: []`).
+namespace bui_motion
+
+priv const MIN_SCALE: f32 = 0.0001
+
+/// 2D rectangle in logical pixels (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct Rect {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// Transform delta inverting `last` back onto `first` from a top-left transform origin (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct FlipDelta {
+    pub dx: f32
+    pub dy: f32
+    pub sx: f32
+    pub sy: f32
+}
+
+/// Scale-corrected shadow offset and blur radius (12 bytes).
+@derive(Eq, Show, Copy)
+pub struct ShadowScale {
+    pub ox: f32
+    pub oy: f32
+    pub blur: f32
+}
+
+priv fn safe_scale(s: f32) -> f32 {
+    if !s.is_finite() || s.abs() < MIN_SCALE {
+        MIN_SCALE
+    } else {
+        s.abs()
+    }
+}
+
+/// Computes the FLIP transform delta that places `last` visually at `first` when progress = 0.
+pub fn flip_compute(first: Rect, last: Rect) -> FlipDelta {
+    let dx = finite_or(first.x - last.x, 0.0)
+    let dy = finite_or(first.y - last.y, 0.0)
+    let valid_lw = last.w.is_finite() && last.w > MIN_SCALE
+    let valid_lh = last.h.is_finite() && last.h > MIN_SCALE
+    let lw = if valid_lw { last.w } else { 1.0 }
+    let lh = if valid_lh { last.h } else { 1.0 }
+    let fw = if first.w.is_finite() && first.w >= 0.0 { first.w } else { lw }
+    let fh = if first.h.is_finite() && first.h >= 0.0 { first.h } else { lh }
+    let sx = if valid_lw { std.f32.max(fw / lw, MIN_SCALE) } else { 1.0 }
+    let sy = if valid_lh { std.f32.max(fh / lh, MIN_SCALE) } else { 1.0 }
+    FlipDelta { dx, dy, sx, sy }
+}
+
+/// Interpolates a `FlipDelta` at normalized progress `u` (`0.0` = `first`, `1.0` = identity at `last`).
+pub fn flip_interpolate(delta: FlipDelta, progress: f32) -> FlipDelta {
+    let u = if progress.is_finite() { progress } else { 1.0 }
+    let inv = 1.0 - u
+    FlipDelta {
+        dx: delta.dx * inv
+        dy: delta.dy * inv
+        sx: std.f32.max(delta.sx + (1.0 - delta.sx) * u, MIN_SCALE)
+        sy: std.f32.max(delta.sy + (1.0 - delta.sy) * u, MIN_SCALE)
+    }
+}
+
+/// Inverse-scale-corrected corner radii `(rx, ry)` so corners stay circular under non-uniform resize.
+pub fn flip_border_radius(target_r: f32, sx: f32, sy: f32) -> (f32, f32) {
+    let r = if target_r.is_finite() && target_r > 0.0 { target_r } else { 0.0 }
+    (r / safe_scale(sx), r / safe_scale(sy))
+}
+
+/// Inverse-scale-corrected border widths `(bx, by)` keeping stroke thickness crisp during FLIP scale.
+pub fn flip_border_width(target_w: f32, sx: f32, sy: f32) -> (f32, f32) {
+    let w = if target_w.is_finite() && target_w > 0.0 { target_w } else { 0.0 }
+    (w / safe_scale(sx), w / safe_scale(sy))
+}
+
+/// Inverse transform scale `(1 / sx, 1 / sy)` applied to child text/icons to prevent stretching.
+pub fn flip_child_inverse(sx: f32, sy: f32) -> (f32, f32) {
+    (1.0 / safe_scale(sx), 1.0 / safe_scale(sy))
+}
+
+/// Inverse-scale-corrected shadow offsets and geometric-mean blur radius.
+pub fn flip_shadow(ox: f32, oy: f32, blur: f32, sx: f32, sy: f32) -> ShadowScale {
+    let ax = safe_scale(sx)
+    let ay = safe_scale(sy)
+    let g = std.f32.sqrt(ax * ay)
+    ShadowScale {
+        ox: finite_or(ox, 0.0) / ax
+        oy: finite_or(oy, 0.0) / ay
+        blur: std.f32.max(finite_or(blur, 0.0), 0.0) / g
+    }
+}

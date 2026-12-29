@@ -1,0 +1,94 @@
+/// Per-digit odometer wheel roll interpolation and vertical edge feathering (`caps: []`).
+namespace bui_motion
+
+/// Instantaneous state of a single decimal wheel inside a clipped slot of height `cell_height_px` (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct DigitWheel {
+    pub lo: u8
+    pub hi: u8
+    pub frac: f32
+    pub y_lo: f32
+    pub y_hi: f32
+}
+
+priv fn smooth01(e0: f32, e1: f32, x: f32) -> f32 {
+    if e1 <= e0 {
+        return if x >= e1 { 1.0 } else { 0.0 }
+    }
+    let t = std.f32.clamp((x - e0) / (e1 - e0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Samples a wrapped decimal digit wheel `(0..9)` at continuous `phase` inside a cell of height `cell_height_px`.
+pub fn wheel_sample(phase: f32, cell_height_px: f32) -> DigitWheel {
+    let h = std.f32.max(finite_or(cell_height_px, 24.0), 1.0)
+    let p = finite_or(phase, 0.0)
+    let pos = std.f32.rem_euclid(p, 10.0)
+    let lo_f = std.f32.floor(pos)
+    let lo = (lo_f.to_u32() % 10u32).to_u8()
+    let hi = ((lo.to_u32() + 1u32) % 10u32).to_u8()
+    let frac = std.f32.clamp(pos - lo_f, 0.0, 1.0)
+    DigitWheel {
+        lo
+        hi
+        frac
+        y_lo: -frac * h
+        y_hi: (1.0 - frac) * h
+    }
+}
+
+/// Computes soft top/bottom alpha mask feather in `[0.0, 1.0]` for wheel offset `y_px`.
+pub fn wheel_alpha_mask(y_px: f32, cell_height_px: f32, feather_ratio: f32) -> f32 {
+    let h = std.f32.max(finite_or(cell_height_px, 24.0), 1.0)
+    let r = std.f32.clamp(finite_or(feather_ratio, 0.18), 0.0, 0.5)
+    let m = h * r
+    if m <= 0.0001 {
+        return 1.0
+    }
+    let y = finite_or(y_px, 0.0)
+    smooth01(0.0, m, y) * smooth01(0.0, m, h - y)
+}
+
+/// Interpolates continuous wheel phase toward `target_digit` (`0..9`).
+/// When `delta_sign > 0`, rolls strictly forward; `< 0`, rolls backward; `0`, shortest wrap.
+pub fn odometer_phase_step(current_phase: f32, target_digit: u8, delta_sign: i32, progress: f32) -> f32 {
+    let cur = finite_or(current_phase, 0.0)
+    let t = std.f32.clamp(finite_or(progress, 1.0), 0.0, 1.0)
+    let cur_mod = std.f32.rem_euclid(cur, 10.0)
+    let tgt = (target_digit.to_u32() % 10u32).to_f32()
+    let raw_delta = tgt - cur_mod
+    let delta = if delta_sign > 0 {
+        if raw_delta < 0.0 { raw_delta + 10.0 } else { raw_delta }
+    } else if delta_sign < 0 {
+        if raw_delta > 0.0 { raw_delta - 10.0 } else { raw_delta }
+    } else {
+        if raw_delta > 5.0 {
+            raw_delta - 10.0
+        } else if raw_delta < -5.0 {
+            raw_delta + 10.0
+        } else {
+            raw_delta
+        }
+    }
+    cur + delta * t
+}
+
+/// Extracts decimal digits of `value` most-significant first into `out` (always at least 1 digit).
+pub fn odometer_digits_u64(value: u64, mut out: Vec<u8>) {
+    out.clear()
+    if value == 0u64 {
+        out.push(0u8)
+        return
+    }
+    let rev: Vec<u8> = Vec.with_capacity(20)
+    let n = value
+    while n > 0u64 {
+        rev.push((n % 10u64).to_u8())
+        n /= 10u64
+    }
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(rev[i])
+    }
+}

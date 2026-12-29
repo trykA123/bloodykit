@@ -150,6 +150,7 @@ const EXACT_CAPS: Record<string, string[]> = {
   blex: [],
   btest: [],
   bui_tokens: [],
+  bui_motion: [],
   bseed: ["Random"],
   bwalk: ["Fs"],
   bio: ["Fs", "Stdio"],

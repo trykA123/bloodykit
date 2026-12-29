@@ -1,0 +1,79 @@
+/// UIScrollView/Vaul momentum projection, rubber-band overscroll damping, and snap target selection (`caps: []`).
+namespace bui_motion
+
+/// Standard Apple UIScrollView normal deceleration rate.
+pub const DECEL_NORMAL: f32 = 0.998
+
+/// Faster deceleration rate suited to sheets, drawers, and panels.
+pub const DECEL_FAST: f32 = 0.990
+
+/// Standard Apple UIScrollView rubber-band resistance coefficient.
+pub const RUBBER_BAND_COEFF: f32 = 0.55
+
+/// Discrete ms-step geometric flick projection: `pos + (vel_px_s / 1000) * d / (1 - d)`.
+pub fn project_decel(pos: f32, vel_px_s: f32, decel_rate: f32) -> f32 {
+    let p = finite_or(pos, 0.0)
+    let v = finite_or(vel_px_s, 0.0)
+    let d = std.f32.clamp(finite_or(decel_rate, DECEL_NORMAL), 0.001, 0.9999)
+    p + (v / 1000.0) * d / (1.0 - d)
+}
+
+/// Continuous integral equivalent of geometric deceleration projection: `pos + v / (-ln(d) * 1000)`.
+pub fn project_decel_continuous(pos: f32, vel_px_s: f32, decel_rate: f32) -> f32 {
+    let p = finite_or(pos, 0.0)
+    let v = finite_or(vel_px_s, 0.0)
+    let d = std.f32.clamp(finite_or(decel_rate, DECEL_NORMAL), 0.001, 0.9999)
+    let rate = -std.f32.ln(d) * 1000.0
+    p + v / rate
+}
+
+/// Sign-preserving Apple rubber-band overscroll resistance, asymptotically bounded by `dim`.
+pub fn rubber_band(overscroll: f32, dim: f32, coeff: f32) -> f32 {
+    if !overscroll.is_finite() || overscroll == 0.0 {
+        return 0.0
+    }
+    let d = std.f32.max(finite_or(dim, 1.0), 1.0)
+    let c = std.f32.max(finite_or(coeff, RUBBER_BAND_COEFF), 0.0)
+    let x = overscroll.abs()
+    let damped = (1.0 - 1.0 / (x * c / d + 1.0)) * d
+    if overscroll < 0.0 { -damped } else { damped }
+}
+
+/// Clamps `pos` to `[min_val, max_val]`, applying rubber-band resistance outside bounds.
+pub fn rubber_band_clamp(pos: f32, min_val: f32, max_val: f32, dim: f32, coeff: f32) -> f32 {
+    let lo = finite_or(min_val, 0.0)
+    let hi = std.f32.max(finite_or(max_val, lo), lo)
+    let p = finite_or(pos, lo)
+    if p < lo {
+        lo + rubber_band(p - lo, dim, coeff)
+    } else if p > hi {
+        hi + rubber_band(p - hi, dim, coeff)
+    } else {
+        p
+    }
+}
+
+/// Returns the snap point in `points` nearest to `target` (returns `target` when `points` is empty).
+pub fn nearest_snap(target: f32, points: [f32]) -> f32 {
+    let tg = finite_or(target, 0.0)
+    let found = false
+    let best = tg
+    let best_dist: f32 = std.f32.INFINITY
+    for pt in points {
+        if !pt.is_finite() {
+            continue
+        }
+        let dist = (pt - tg).abs()
+        if !found || dist < best_dist {
+            found = true
+            best = pt
+            best_dist = dist
+        }
+    }
+    best
+}
+
+/// Projects release velocity and chooses the nearest snap point.
+pub fn project_snap(pos: f32, vel_px_s: f32, decel_rate: f32, points: [f32]) -> f32 {
+    nearest_snap(project_decel(pos, vel_px_s, decel_rate), points)
+}

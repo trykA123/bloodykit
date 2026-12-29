@@ -1,0 +1,680 @@
+/// GSAP-style Core Ticker, Tween Registry, scoped `MotionContext`, and `MatchMediaRule` (`caps: []`).
+namespace bui_motion
+
+priv const ENGINE_NS_PER_MS: u64 = 1_000_000u64
+
+/// Overwrite conflict policy when registering a tween on an existing target (`1` byte).
+@derive(Eq, Show, Copy)
+pub enum OverwriteMode {
+    None
+    Auto
+    All
+}
+
+/// Lifecycle state of a registered tween (`1` byte).
+@derive(Eq, Show, Copy)
+pub enum TweenStatus {
+    Pending
+    Active
+    Paused
+    Completed
+    Killed
+}
+
+/// Interpolation mode for a registered tween (`1` byte).
+@derive(Eq, Show, Copy)
+pub enum TweenMode {
+    To
+    From
+    FromTo
+}
+
+/// Motion accessibility mode replacing boolean `reduced` flags (`1` byte).
+@derive(Eq, Show, Copy)
+pub enum MotionMode {
+    Animated
+    Reduced
+}
+
+/// Reduced-motion predicate for `MatchMediaRule` (`1` byte).
+@derive(Eq, Show, Copy)
+pub enum ReducedPref {
+    Any
+    NoPreference
+    Reduce
+}
+
+/// Transition reported by `MatchMediaRule.sync` (`1` byte).
+@derive(Eq, Show, Copy)
+pub enum MatchTransition {
+    Unchanged
+    Activated
+    Reverted
+}
+
+/// Strongly typed animation target identifier (`8` bytes).
+@derive(Eq, Show, Copy)
+pub struct TargetId {
+    pub id: u64
+}
+
+/// Strongly typed animatable property identifier (`4` bytes).
+@derive(Eq, Show, Copy)
+pub struct PropKey {
+    pub id: u32
+}
+
+/// Current scalar property value for a `(target, prop)` slot (`16` bytes).
+@derive(Eq, Show, Copy)
+pub struct PropSlot {
+    pub target: TargetId
+    pub prop: PropKey
+    pub value: f32
+}
+
+/// Initial property snapshot captured for `MotionEngine.revert_context` (`24` bytes).
+@derive(Eq, Show, Copy)
+pub struct ContextSnapshot {
+    pub ctx_id: u64
+    pub target: TargetId
+    pub prop: PropKey
+    pub existed: bool
+    pub initial_val: f32
+}
+
+/// Registered tween record inside `MotionEngine` (non-`Copy` due to size > 64 bytes).
+@derive(Eq, Show)
+pub struct TweenEntry {
+    pub id: u64
+    pub ctx_id: u64
+    pub target: TargetId
+    pub prop: PropKey
+    pub mode: TweenMode
+    pub status: TweenStatus
+    pub start_val: f32
+    pub from_val: f32
+    pub to_val: f32
+    pub started: bool
+    pub delay_ns: u64
+    pub elapsed_ns: u64
+    pub duration_ns: u64
+    pub ease: Ease
+}
+
+/// Scoped animation context handle mirroring `gsap.context()` (`8` bytes).
+@derive(Eq, Show, Copy)
+pub struct MotionContext {
+    pub id: u64
+}
+
+/// Responsive and reduced-motion rule mirroring `gsap.matchMedia()` (`32` bytes).
+@derive(Eq, Show, Copy)
+pub struct MatchMediaRule {
+    pub min_width: f32
+    pub max_width: f32
+    pub min_height: f32
+    pub max_height: f32
+    pub reduced_pref: ReducedPref
+    pub ctx_id: u64
+    pub active: bool
+}
+
+/// Central pure-Blood tween registry and ticker with strict zero-frames-at-rest `step(dt_ns)`.
+@derive(Eq, Show)
+pub struct MotionEngine {
+    pub props: Vec<PropSlot>
+    pub tweens: Vec<TweenEntry>
+    pub snapshots: Vec<ContextSnapshot>
+    pub next_tween_id: u64
+    pub next_ctx_id: u64
+    pub active_ctx_id: u64
+    pub time_scale: f32
+    pub paused: bool
+    pub motion_mode: MotionMode
+}
+
+priv fn engine_ms_to_ns(ms: u64) -> u64 {
+    if ms > std.u64.MAX / ENGINE_NS_PER_MS {
+        std.u64.MAX
+    } else {
+        ms * ENGINE_NS_PER_MS
+    }
+}
+
+priv fn find_prop_idx(props: [PropSlot], target: TargetId, prop: PropKey) -> Option<u64> {
+    for i in 0..props.len() {
+        let slot = props[i]
+        if slot.target == target && slot.prop == prop {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn has_snapshot(snaps: [ContextSnapshot], ctx_id: u64, target: TargetId, prop: PropKey) -> bool {
+    for s in snaps {
+        if s.ctx_id == ctx_id && s.target == target && s.prop == prop {
+            return true
+        }
+    }
+    false
+}
+
+/// Constructs a `TargetId` from a raw numeric identifier.
+pub fn TargetId.new(id: u64) -> TargetId {
+    TargetId { id }
+}
+
+/// Constructs a `PropKey` from a raw numeric identifier.
+pub fn PropKey.new(id: u32) -> PropKey {
+    PropKey { id }
+}
+
+/// Creates an empty resting `MotionEngine` with `time_scale = 1.0`.
+pub fn MotionEngine.new() -> MotionEngine {
+    MotionEngine {
+        props: []
+        tweens: []
+        snapshots: []
+        next_tween_id: 1u64
+        next_ctx_id: 1u64
+        active_ctx_id: 0u64
+        time_scale: 1.0
+        paused: false
+        motion_mode: .Animated
+    }
+}
+
+priv fn MotionEngine.snapshot_if_scoped(mut e: MotionEngine, target: TargetId, prop: PropKey) {
+    if e.active_ctx_id == 0u64 {
+        return
+    }
+    if has_snapshot(e.snapshots.view_of(), e.active_ctx_id, target, prop) {
+        return
+    }
+    let idx = find_prop_idx(e.props.view_of(), target, prop)
+    let existed = idx.is_some()
+    let initial_val = match idx {
+        .Some(i) => e.props[i].value
+        .None => 0.0
+    }
+    e.snapshots.push(ContextSnapshot {
+        ctx_id: e.active_ctx_id
+        target
+        prop
+        existed
+        initial_val
+    })
+}
+
+priv fn MotionEngine.write_prop(mut e: MotionEngine, target: TargetId, prop: PropKey, value: f32) {
+    let v = finite_or(value, 0.0)
+    match find_prop_idx(e.props.view_of(), target, prop) {
+        .Some(i) => { e.props[i].value = v }
+        .None => { e.props.push(PropSlot { target, prop, value: v }) }
+    }
+}
+
+priv fn MotionEngine.remove_prop(mut e: MotionEngine, target: TargetId, prop: PropKey) {
+    let idx = find_prop_idx(e.props.view_of(), target, prop)
+    let .Some(i) = idx else { return }
+    let last = e.props.len() - 1u64
+    if i != last {
+        e.props[i] = e.props[last]
+    }
+    let _ = e.props.pop() catch { NotFound { .. } => PropSlot { target, prop, value: 0.0 } }
+}
+
+priv fn MotionEngine.compact_tweens(mut e: MotionEngine) {
+    e.tweens.retain { tw => tw.status != .Killed && tw.status != .Completed }
+}
+
+priv fn MotionEngine.apply_overwrite(
+    mut e: MotionEngine
+    target: TargetId
+    prop: PropKey
+    mode: OverwriteMode
+) {
+    let killed_any = false
+    match mode {
+        .None => {}
+        .Auto => {
+            for i in 0..e.tweens.len() {
+                let st = e.tweens[i].status
+                if (st == .Pending || st == .Active || st == .Paused) &&
+                    e.tweens[i].target == target &&
+                    e.tweens[i].prop == prop {
+                    e.tweens[i].status = .Killed
+                    killed_any = true
+                }
+            }
+        }
+        .All => {
+            for i in 0..e.tweens.len() {
+                let st = e.tweens[i].status
+                if (st == .Pending || st == .Active || st == .Paused) &&
+                    e.tweens[i].target == target {
+                    e.tweens[i].status = .Killed
+                    killed_any = true
+                }
+            }
+        }
+    }
+    if killed_any {
+        e.compact_tweens()
+    }
+}
+
+/// Allocates a new context identifier without switching the active context.
+pub fn MotionEngine.create_context(mut e: MotionEngine) -> MotionContext {
+    let id = e.next_ctx_id
+    e.next_ctx_id += 1u64
+    MotionContext { id }
+}
+
+/// Begins a new scoped context and activates it so subsequent tweens and sets record rollback snapshots.
+pub fn MotionEngine.begin_context(mut e: MotionEngine) -> MotionContext {
+    let ctx = e.create_context()
+    e.active_ctx_id = ctx.id
+    ctx
+}
+
+/// Switches the active context to `ctx` (pass `MotionContext { id: 0u64 }` for root scope).
+pub fn MotionEngine.set_active_context(mut e: MotionEngine, ctx: MotionContext) {
+    e.active_ctx_id = ctx.id
+}
+
+/// Ends the current context scope and restores root scope (`id = 0`).
+pub fn MotionEngine.end_context(mut e: MotionEngine) {
+    e.active_ctx_id = 0u64
+}
+
+/// Kills all tweens created within `ctx_id`, compacts tombstones, and restores initial property values cleanly.
+pub fn MotionEngine.revert_context(mut e: MotionEngine, ctx_id: u64) {
+    if ctx_id == 0u64 {
+        return
+    }
+    let killed_any = false
+    for i in 0..e.tweens.len() {
+        if e.tweens[i].ctx_id == ctx_id {
+            e.tweens[i].status = .Killed
+            killed_any = true
+        }
+    }
+    if killed_any {
+        e.compact_tweens()
+    }
+    let idx = e.snapshots.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let snap = e.snapshots[idx]
+        if snap.ctx_id == ctx_id {
+            if snap.existed {
+                e.write_prop(snap.target, snap.prop, snap.initial_val)
+            } else {
+                e.remove_prop(snap.target, snap.prop)
+            }
+        }
+    }
+    e.snapshots.retain { snap => snap.ctx_id != ctx_id }
+    if e.active_ctx_id == ctx_id {
+        e.active_ctx_id = 0u64
+    }
+}
+
+/// Immediately sets `(target, prop)` to `value` and overwrites conflicting tweens on that slot.
+pub fn MotionEngine.set(mut e: MotionEngine, target: TargetId, prop: PropKey, value: f32) {
+    e.snapshot_if_scoped(target, prop)
+    e.apply_overwrite(target, prop, .Auto)
+    e.write_prop(target, prop, value)
+}
+
+/// Reads the current scalar property value for `(target, prop)`, returning `0.0` if unset.
+pub fn MotionEngine.read_prop(e: MotionEngine, target: TargetId, prop: PropKey) -> f32 {
+    match find_prop_idx(e.props.view_of(), target, prop) {
+        .Some(i) => e.props[i].value
+        .None => 0.0
+    }
+}
+
+/// Reads the current scalar property value if present.
+pub fn MotionEngine.try_read_prop(e: MotionEngine, target: TargetId, prop: PropKey) -> Option<f32> {
+    match find_prop_idx(e.props.view_of(), target, prop) {
+        .Some(i) => .Some(e.props[i].value)
+        .None => .None
+    }
+}
+
+priv fn MotionEngine.register_tween(
+    mut e: MotionEngine
+    target: TargetId
+    prop: PropKey
+    mode: TweenMode
+    from_val: f32
+    to_val: f32
+    duration_ms: u64
+    delay_ms: u64
+    ease: Ease
+    overwrite: OverwriteMode
+) -> u64 {
+    let f_val = finite_or(from_val, 0.0)
+    let t_val = finite_or(to_val, 0.0)
+    let current = e.read_prop(target, prop)
+
+    e.snapshot_if_scoped(target, prop)
+    e.apply_overwrite(target, prop, overwrite)
+
+    let id = e.next_tween_id
+    e.next_tween_id += 1u64
+
+    let dur_ns = engine_ms_to_ns(duration_ms)
+    let dly_ns = engine_ms_to_ns(delay_ms)
+
+    let (eff_from, eff_to, initial_started) = match mode {
+        .To => (current, t_val, dly_ns == 0u64)
+        .From => (f_val, current, true)
+        .FromTo => (f_val, t_val, true)
+    }
+
+    // Immediate completion under Reduced motion or zero-duration with no delay (never leaves tombstones).
+    if e.motion_mode == .Reduced || (dur_ns == 0u64 && dly_ns == 0u64) {
+        e.write_prop(target, prop, eff_to)
+        return id
+    }
+
+    match mode {
+        .From => { e.write_prop(target, prop, eff_from) }
+        .FromTo => { e.write_prop(target, prop, eff_from) }
+        .To => {}
+    }
+
+    let status = if dly_ns > 0u64 { TweenStatus.Pending } else { TweenStatus.Active }
+    e.tweens.push(TweenEntry {
+        id
+        ctx_id: e.active_ctx_id
+        target
+        prop
+        mode
+        status
+        start_val: eff_from
+        from_val: eff_from
+        to_val: eff_to
+        started: initial_started
+        delay_ns: dly_ns
+        elapsed_ns: 0u64
+        duration_ns: dur_ns
+        ease
+    })
+    id
+}
+
+/// Registers a GSAP-style `to()` tween animating from current property value to `to_val`.
+pub fn MotionEngine.to(
+    mut e: MotionEngine
+    target: TargetId
+    prop: PropKey
+    to_val: f32
+    duration_ms: u64
+    delay_ms: u64
+    ease: Ease
+    overwrite: OverwriteMode
+) -> u64 {
+    let cur = e.read_prop(target, prop)
+    e.register_tween(target, prop, .To, cur, to_val, duration_ms, delay_ms, ease, overwrite)
+}
+
+/// Registers a GSAP-style `from()` tween starting immediately at `from_val` and settling at current value.
+pub fn MotionEngine.from(
+    mut e: MotionEngine
+    target: TargetId
+    prop: PropKey
+    from_val: f32
+    duration_ms: u64
+    delay_ms: u64
+    ease: Ease
+    overwrite: OverwriteMode
+) -> u64 {
+    let cur = e.read_prop(target, prop)
+    e.register_tween(target, prop, .From, from_val, cur, duration_ms, delay_ms, ease, overwrite)
+}
+
+/// Registers a GSAP-style `fromTo()` tween explicitly defining both endpoints.
+pub fn MotionEngine.from_to(
+    mut e: MotionEngine
+    target: TargetId
+    prop: PropKey
+    from_val: f32
+    to_val: f32
+    duration_ms: u64
+    delay_ms: u64
+    ease: Ease
+    overwrite: OverwriteMode
+) -> u64 {
+    e.register_tween(target, prop, .FromTo, from_val, to_val, duration_ms, delay_ms, ease, overwrite)
+}
+
+/// Kills and compacts all non-completed tweens associated with `target`.
+pub fn MotionEngine.kill_tweens_of(mut e: MotionEngine, target: TargetId) {
+    let killed_any = false
+    for i in 0..e.tweens.len() {
+        let st = e.tweens[i].status
+        if (st == .Pending || st == .Active || st == .Paused) && e.tweens[i].target == target {
+            e.tweens[i].status = .Killed
+            killed_any = true
+        }
+    }
+    if killed_any {
+        e.compact_tweens()
+    }
+}
+
+/// Kills and compacts all non-completed tweens across the entire engine.
+pub fn MotionEngine.kill_all(mut e: MotionEngine) {
+    let killed_any = false
+    for i in 0..e.tweens.len() {
+        let st = e.tweens[i].status
+        if st == .Pending || st == .Active || st == .Paused {
+            e.tweens[i].status = .Killed
+            killed_any = true
+        }
+    }
+    if killed_any {
+        e.compact_tweens()
+    }
+}
+
+/// Sets the global ticker playback multiplier (clamped to `[0.01, 16.0]`).
+pub fn MotionEngine.set_time_scale(mut e: MotionEngine, scale: f32) {
+    e.time_scale = std.f32.clamp(finite_or(scale, 1.0), 0.01, 16.0)
+}
+
+/// Pauses all ticker progression until `resume_all` is called.
+pub fn MotionEngine.pause_all(mut e: MotionEngine) {
+    e.paused = true
+}
+
+/// Resumes ticker progression.
+pub fn MotionEngine.resume_all(mut e: MotionEngine) {
+    e.paused = false
+}
+
+/// Switches motion mode; entering `Reduced` snaps all live tweens to their targets and compacts them immediately.
+pub fn MotionEngine.set_motion_mode(mut e: MotionEngine, mode: MotionMode) {
+    e.motion_mode = mode
+    if mode == .Reduced {
+        let finished_any = false
+        for i in 0..e.tweens.len() {
+            let st = e.tweens[i].status
+            if st == .Pending || st == .Active || st == .Paused {
+                let target = e.tweens[i].target
+                let prop = e.tweens[i].prop
+                let end_v = e.tweens[i].to_val
+                e.tweens[i].status = .Completed
+                e.write_prop(target, prop, end_v)
+                finished_any = true
+            }
+        }
+        if finished_any {
+            e.compact_tweens()
+        }
+    }
+}
+
+/// Returns the number of live (`Pending` or `Active`) tweens currently tracked.
+pub fn MotionEngine.active_count(e: MotionEngine) -> u64 {
+    let count: u64 = 0u64
+    for tw in e.tweens.view_of() {
+        if tw.status == .Pending || tw.status == .Active {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Queries the lifecycle status of a live tween `tween_id` (`.None` once completed, killed, or unknown).
+pub fn MotionEngine.tween_status(e: MotionEngine, tween_id: u64) -> Option<TweenStatus> {
+    for tw in e.tweens.view_of() {
+        if tw.id == tween_id {
+            return .Some(tw.status)
+        }
+    }
+    .None
+}
+
+/// Advances all active and pending tweens by `dt_ns * time_scale`, compacting completed tweens.
+/// Returns `true` only while live tweens remain; returns `false` when paused or completely idle (`0 FPS at rest`).
+pub fn MotionEngine.step(mut e: MotionEngine, dt_ns: u64) -> bool {
+    if e.paused || e.active_count() == 0u64 {
+        return false
+    }
+    if e.motion_mode == .Reduced {
+        e.set_motion_mode(.Reduced)
+        return false
+    }
+    let scaled_f = dt_ns.to_f64() * e.time_scale.to_f64()
+    let scaled_dt: u64 = if scaled_f >= std.u64.MAX.to_f64() {
+        std.u64.MAX
+    } else if scaled_f <= 0.0 {
+        0u64
+    } else {
+        scaled_f.to_u64()
+    }
+    let still_live = false
+    let completed_any = false
+
+    for i in 0..e.tweens.len() {
+        let st = e.tweens[i].status
+        if st != .Pending && st != .Active {
+            continue
+        }
+        let rem_dt = scaled_dt
+        if e.tweens[i].status == .Pending {
+            if rem_dt < e.tweens[i].delay_ns {
+                e.tweens[i].delay_ns -= rem_dt
+                still_live = true
+                continue
+            }
+            rem_dt -= e.tweens[i].delay_ns
+            e.tweens[i].delay_ns = 0u64
+            e.tweens[i].status = .Active
+            if !e.tweens[i].started {
+                let target = e.tweens[i].target
+                let prop = e.tweens[i].prop
+                e.tweens[i].start_val = e.read_prop(target, prop)
+                e.tweens[i].started = true
+            }
+        }
+        let dur = e.tweens[i].duration_ns
+        let new_el = if rem_dt > std.u64.MAX - e.tweens[i].elapsed_ns {
+            std.u64.MAX
+        } else {
+            e.tweens[i].elapsed_ns + rem_dt
+        }
+        e.tweens[i].elapsed_ns = new_el
+        let target = e.tweens[i].target
+        let prop = e.tweens[i].prop
+        let sv = e.tweens[i].start_val
+        let tv = e.tweens[i].to_val
+        if dur == 0u64 || new_el >= dur {
+            e.tweens[i].elapsed_ns = dur
+            e.tweens[i].status = .Completed
+            e.write_prop(target, prop, tv)
+            completed_any = true
+        } else {
+            let raw_t = (new_el.to_f64() / dur.to_f64()).to_f32()
+            let u = e.tweens[i].ease.eval(raw_t)
+            e.write_prop(target, prop, sv + (tv - sv) * u)
+            still_live = true
+        }
+    }
+    if completed_any {
+        e.compact_tweens()
+    }
+    still_live
+}
+
+/// Constructs a responsive and accessibility rule mirroring `gsap.matchMedia()`.
+pub fn MatchMediaRule.new(
+    min_width: f32
+    max_width: f32
+    min_height: f32
+    max_height: f32
+    reduced_pref: ReducedPref
+) -> MatchMediaRule {
+    let lo_w = finite_or(min_width, 0.0)
+    let hi_w = std.f32.max(finite_or(max_width, 100000.0), lo_w)
+    let lo_h = finite_or(min_height, 0.0)
+    let hi_h = std.f32.max(finite_or(max_height, 100000.0), lo_h)
+    MatchMediaRule {
+        min_width: lo_w
+        max_width: hi_w
+        min_height: lo_h
+        max_height: hi_h
+        reduced_pref
+        ctx_id: 0u64
+        active: false
+    }
+}
+
+/// Evaluates whether viewport `(width, height)` and `pref` satisfy this rule.
+pub fn MatchMediaRule.matches(
+    r: MatchMediaRule
+    width: f32
+    height: f32
+    pref: ReducedPref
+) -> bool {
+    let w = finite_or(width, 0.0)
+    let h = finite_or(height, 0.0)
+    let size_ok = w >= r.min_width && w <= r.max_width && h >= r.min_height && h <= r.max_height
+    let pref_ok = match r.reduced_pref {
+        .Any => true
+        .NoPreference => pref == .NoPreference
+        .Reduce => pref == .Reduce
+    }
+    size_ok && pref_ok
+}
+
+/// Synchronizes this rule against `engine`, creating a context on enter and reverting it on exit.
+pub fn MatchMediaRule.sync(
+    mut r: MatchMediaRule
+    mut engine: MotionEngine
+    width: f32
+    height: f32
+    pref: ReducedPref
+) -> MatchTransition {
+    let ok = r.matches(width, height, pref)
+    if ok && !r.active {
+        let ctx = engine.create_context()
+        r.ctx_id = ctx.id
+        r.active = true
+        .Activated
+    } else if !ok && r.active {
+        let old_id = r.ctx_id
+        r.ctx_id = 0u64
+        r.active = false
+        engine.revert_context(old_id)
+        .Reverted
+    } else {
+        .Unchanged
+    }
+}

@@ -1,0 +1,217 @@
+/// Accordion height spring, shared-element hero pose, circular theme reveal, and page transitions (`caps: []`).
+namespace bui_motion
+
+/// Page transition style with automatic reduced-motion downgrade to `Crossfade` (1 byte).
+@derive(Eq, Show, Copy)
+pub enum PageTransitionKind {
+    Crossfade
+    Wipe
+    Zoom
+    IrisReveal
+}
+
+/// Interpolated pose for incoming and outgoing views during a page transition (28 bytes).
+@derive(Eq, Show, Copy)
+pub struct PagePose {
+    pub in_alpha: f32
+    pub out_alpha: f32
+    pub in_x_frac: f32
+    pub out_x_frac: f32
+    pub in_scale: f32
+    pub out_scale: f32
+    pub reveal_frac: f32
+}
+
+/// Target state for an `AccordionState` toggle (1 byte).
+@derive(Eq, Show, Copy)
+pub enum AccordionGoal {
+    Closed
+    Open
+}
+
+/// Interruptible accordion container state driven by a closed-form height spring (48 bytes).
+@derive(Eq, Show, Copy)
+pub struct AccordionState {
+    pub height: ClosedSpring
+    pub closed_h: f32
+    pub open_h: f32
+    pub open: bool
+}
+
+/// Combined shared-element hero transition pose with inverse-corrected radii and crossfade (28 bytes).
+@derive(Eq, Show, Copy)
+pub struct SharedElementPose {
+    pub dx: f32
+    pub dy: f32
+    pub sx: f32
+    pub sy: f32
+    pub rx: f32
+    pub ry: f32
+    pub alpha: f32
+}
+
+/// Returns the effective transition kind (downgrades spatial transitions to `Crossfade` under reduced motion).
+pub fn PageTransitionKind.effective(kind: PageTransitionKind, reduced: bool) -> PageTransitionKind {
+    if reduced {
+        .Crossfade
+    } else {
+        kind
+    }
+}
+
+/// Evaluates incoming/outgoing view poses for `kind` at normalized `progress` in `[0.0, 1.0]`.
+pub fn page_transition_pose(
+    kind: PageTransitionKind
+    progress: f32
+    reduced: bool
+) -> PagePose {
+    let p = std.f32.clamp(finite_or(progress, 1.0), 0.0, 1.0)
+    let eff = kind.effective(reduced)
+    match eff {
+        .Crossfade => {
+            let u = if reduced { 1.0 } else { bui_tokens.ease_in_out_std(p) }
+            PagePose {
+                in_alpha: u
+                out_alpha: 1.0 - u
+                in_x_frac: 0.0
+                out_x_frac: 0.0
+                in_scale: 1.0
+                out_scale: 1.0
+                reveal_frac: u
+            }
+        }
+        .Wipe => {
+            let u = bui_tokens.ease_out_strong(p)
+            PagePose {
+                in_alpha: 1.0
+                out_alpha: std.f32.lerp(1.0, 0.72, u)
+                in_x_frac: std.f32.lerp(0.18, 0.0, u)
+                out_x_frac: std.f32.lerp(0.0, -0.08, u)
+                in_scale: 1.0
+                out_scale: 1.0
+                reveal_frac: u
+            }
+        }
+        .Zoom => {
+            let u = bui_tokens.ease_out_strong(p)
+            PagePose {
+                in_alpha: u
+                out_alpha: 1.0 - u
+                in_x_frac: 0.0
+                out_x_frac: 0.0
+                in_scale: std.f32.lerp(0.95, 1.0, u)
+                out_scale: std.f32.lerp(1.0, 1.03, u)
+                reveal_frac: u
+            }
+        }
+        .IrisReveal => {
+            let u = bui_tokens.ease_theme_reveal(p)
+            PagePose {
+                in_alpha: 1.0
+                out_alpha: 1.0
+                in_x_frac: 0.0
+                out_x_frac: 0.0
+                in_scale: 1.0
+                out_scale: 1.0
+                reveal_frac: u
+            }
+        }
+    }
+}
+
+/// Computes exact farthest-corner radius for a circular clip-path reveal originating at `(ox, oy)`
+/// over viewport `(w, h)`, eased by `ease` at `progress` in `[0.0, 1.0]`.
+pub fn circular_reveal_radius(
+    ox: f32
+    oy: f32
+    w: f32
+    h: f32
+    progress: f32
+    ease: Ease
+) -> f32 {
+    let cw = std.f32.max(finite_or(w, 0.0), 0.0)
+    let ch = std.f32.max(finite_or(h, 0.0), 0.0)
+    let x = finite_or(ox, cw * 0.5)
+    let y = finite_or(oy, ch * 0.5)
+    let dx = std.f32.max(x.abs(), (cw - x).abs())
+    let dy = std.f32.max(y.abs(), (ch - y).abs())
+    let max_r = std.f32.hypot(dx, dy)
+    let u = ease.eval(std.f32.clamp(finite_or(progress, 1.0), 0.0, 1.0))
+    max_r * u
+}
+
+/// Creates a closed `AccordionState` with `closed_h` and expanded `open_h` pixel heights.
+pub fn AccordionState.new(
+    closed_h: f32
+    open_h: f32
+    spec: bui_tokens.SpringSpec
+    now_ns: u64
+) -> AccordionState {
+    let ch = std.f32.max(finite_or(closed_h, 0.0), 0.0)
+    let oh = std.f32.max(finite_or(open_h, ch), ch)
+    AccordionState {
+        height: ClosedSpring.at(ch, spec, now_ns)
+        closed_h: ch
+        open_h: oh
+        open: false
+    }
+}
+
+/// Opens or closes the accordion interruptibly from its live height and velocity.
+pub fn AccordionState.set_open(mut a: AccordionState, goal: AccordionGoal, now_ns: u64, reduced: bool) {
+    let next_open = match goal {
+        .Open => true
+        .Closed => false
+    }
+    a.open = next_open
+    let target = if next_open { a.open_h } else { a.closed_h }
+    a.height.retarget(target, now_ns, reduced)
+}
+
+/// Updates target open content height dynamically (retargets live when already open).
+pub fn AccordionState.set_content_height(
+    mut a: AccordionState
+    next_open_h: f32
+    now_ns: u64
+    reduced: bool
+) {
+    a.open_h = std.f32.max(finite_or(next_open_h, a.closed_h), a.closed_h)
+    if a.open {
+        a.height.retarget(a.open_h, now_ns, reduced)
+    }
+}
+
+/// Evaluates `(height_px, content_opacity, animating)` at `now_ns`.
+pub fn AccordionState.eval(a: AccordionState, now_ns: u64) -> (f32, f32, bool) {
+    let (h, _) = a.height.eval(now_ns)
+    let span = a.open_h - a.closed_h
+    let op = if span <= 0.0001 {
+        if a.open { 1.0 } else { 0.0 }
+    } else {
+        std.f32.clamp((h - a.closed_h) / span, 0.0, 1.0)
+    }
+    (std.f32.max(h, 0.0), op, !a.height.is_settled(now_ns))
+}
+
+/// Computes a combined FLIP shared-element pose with inverse-corrected circular corner radii and crossfade alpha.
+pub fn shared_element_pose(
+    first: Rect
+    last: Rect
+    target_r: f32
+    progress: f32
+    reduced: bool
+) -> SharedElementPose {
+    let u = if reduced { 1.0 } else { std.f32.clamp(finite_or(progress, 1.0), 0.0, 1.0) }
+    let delta = flip_compute(first, last)
+    let cur = flip_interpolate(delta, u)
+    let (rx, ry) = flip_border_radius(target_r, cur.sx, cur.sy)
+    SharedElementPose {
+        dx: cur.dx
+        dy: cur.dy
+        sx: cur.sx
+        sy: cur.sy
+        rx
+        ry
+        alpha: u
+    }
+}

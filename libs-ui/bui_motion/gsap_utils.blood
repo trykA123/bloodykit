@@ -1,0 +1,201 @@
+/// Full GSAP `gsap.utils` pure numeric, range, snapping, seeded randomness, shuffle, and distribution toolkit (`caps: []`).
+namespace bui_motion
+
+/// Distribution origin for `distribute_values` (`16` bytes).
+@derive(Eq, Show, Copy)
+pub enum DistributeFrom {
+    Start
+    End
+    Center
+    Edges
+    Random { seed: u64 }
+}
+
+priv fn finite_f64_or(x: f64, fallback: f64) -> f64 {
+    if x.is_nan() || !x.is_finite() { fallback } else { x }
+}
+
+/// Clamps `val` into `[lo, hi]` (safely orders bounds if `hi < lo`).
+pub fn clamp_f64(val: f64, lo: f64, hi: f64) -> f64 {
+    let a = finite_f64_or(lo, 0.0)
+    let b = finite_f64_or(hi, a)
+    let min_v = std.f64.min(a, b)
+    let max_v = std.f64.max(a, b)
+    std.f64.clamp(finite_f64_or(val, min_v), min_v, max_v)
+}
+
+/// Wraps `val` cyclically into `[lo, hi)`.
+pub fn wrap_f64(val: f64, lo: f64, hi: f64) -> f64 {
+    let a = finite_f64_or(lo, 0.0)
+    let b = finite_f64_or(hi, a)
+    let min_v = std.f64.min(a, b)
+    let max_v = std.f64.max(a, b)
+    let span = max_v - min_v
+    if span <= 0.000000001 {
+        return min_v
+    }
+    let rem = std.f64.rem_euclid(finite_f64_or(val, min_v) - min_v, span)
+    if rem >= span {
+        return min_v
+    }
+    let res = min_v + rem
+    if res >= max_v { min_v } else { res }
+}
+
+/// Wraps `val` back-and-forth (triangle wave) within `[lo, hi]`.
+pub fn wrap_yoyo(val: f64, lo: f64, hi: f64) -> f64 {
+    let a = finite_f64_or(lo, 0.0)
+    let b = finite_f64_or(hi, a)
+    let min_v = std.f64.min(a, b)
+    let max_v = std.f64.max(a, b)
+    let span = max_v - min_v
+    if span <= 0.000000001 {
+        return min_v
+    }
+    let period = span * 2.0
+    let p = std.f64.rem_euclid(finite_f64_or(val, min_v) - min_v, period)
+    if p <= span {
+        min_v + p
+    } else {
+        max_v - (p - span)
+    }
+}
+
+/// Snaps `val` to the nearest multiple of `inc`.
+pub fn snap_increment(val: f64, inc: f64) -> f64 {
+    let v = finite_f64_or(val, 0.0)
+    let step = finite_f64_or(inc, 0.0).abs()
+    if step <= 0.000000001 {
+        return v
+    }
+    std.f64.round(v / step) * step
+}
+
+/// Snaps `val` to the closest finite element in `targets` (returns `val` when `targets` has no finite entries).
+pub fn snap_nearest(val: f64, targets: [f64]) -> f64 {
+    let v = finite_f64_or(val, 0.0)
+    let found = false
+    let best = v
+    let best_d: f64 = std.f64.INFINITY
+    for pt in targets {
+        if !pt.is_finite() {
+            continue
+        }
+        let d = (v - pt).abs()
+        if !found || d < best_d {
+            found = true
+            best_d = d
+            best = pt
+        }
+    }
+    best
+}
+
+/// Normalizes `val` relative to `[lo, hi]` without clamping.
+pub fn normalize_f64(val: f64, lo: f64, hi: f64) -> f64 {
+    let a = finite_f64_or(lo, 0.0)
+    let b = finite_f64_or(hi, a)
+    let span = b - a
+    if span.abs() <= 0.000000001 {
+        return 0.0
+    }
+    (finite_f64_or(val, a) - a) / span
+}
+
+/// Linearly interpolates between `a` and `b` at factor `t` without clamping.
+pub fn interpolate_f64(a: f64, b: f64, t: f64) -> f64 {
+    let fa = finite_f64_or(a, 0.0)
+    let fb = finite_f64_or(b, fa)
+    fa + (fb - fa) * finite_f64_or(t, 0.0)
+}
+
+/// Maps `val` linearly from `[in_min, in_max]` onto `[out_min, out_max]` (unclamped, matching `gsap.utils.mapRange`).
+pub fn map_range(val: f64, in_min: f64, in_max: f64, out_min: f64, out_max: f64) -> f64 {
+    interpolate_f64(out_min, out_max, normalize_f64(val, in_min, in_max))
+}
+
+/// Returns a deterministic uniform `f64` in `[lo, hi)` keyed by `(seed, index)`.
+pub fn random_seeded(seed: u64, index: u64, lo: f64, hi: f64) -> f64 {
+    let a = finite_f64_or(lo, 0.0)
+    let b = finite_f64_or(hi, a)
+    let rng = Seed.new(seed).derive(index)
+    let top53 = rng.next_u64() >> 11u64
+    let unit = top53.to_f64() / 9007199254740992.0
+    a + (b - a) * unit
+}
+
+/// Returns a deterministic uniform `f64` in `[lo, hi)` snapped to multiples of `inc`.
+pub fn random_snapped(seed: u64, index: u64, lo: f64, hi: f64, inc: f64) -> f64 {
+    snap_increment(random_seeded(seed, index, lo, hi), inc)
+}
+
+/// Returns a deterministic Fisher-Yates permutation of `0..n`.
+pub fn shuffle_indices(n: u64, seed: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(i)
+    }
+    if n < 2u64 {
+        return out
+    }
+    let rng = Seed.new(seed)
+    let i = n - 1u64
+    while i > 0u64 {
+        let j = rng.next_u64() % (i + 1u64)
+        let tmp = out[i]
+        out[i] = out[j]
+        out[j] = tmp
+        i -= 1u64
+    }
+    out
+}
+
+/// Populates `out` with `count` values distributed from `base` across `amount` matching `gsap.utils.distribute`.
+pub fn distribute_values(
+    count: u64
+    base: f64
+    amount: f64
+    from: DistributeFrom
+    ease: Ease
+    mut out: Vec<f64>
+) {
+    out.clear()
+    if count == 0u64 {
+        return
+    }
+    if count == 1u64 {
+        out.push(finite_f64_or(base, 0.0))
+        return
+    }
+    let b = finite_f64_or(base, 0.0)
+    let amt = finite_f64_or(amount, 0.0)
+    let max_idx = (count - 1u64).to_f64()
+    let center = max_idx * 0.5
+    let min_center_dist: f64 = if count % 2u64 == 0u64 { 0.5 } else { 0.0 }
+    let center_span = center - min_center_dist
+
+    let perm: Vec<u64> = match from {
+        .Random { seed } => shuffle_indices(count, seed)
+        _ => []
+    }
+
+    for i in 0..count {
+        let norm = match from {
+            .Start => i.to_f64() / max_idx
+            .End => (max_idx - i.to_f64()) / max_idx
+            .Center => if center_span <= 0.000001 {
+                0.0
+            } else {
+                ((i.to_f64() - center).abs() - min_center_dist) / center_span
+            }
+            .Edges => if center_span <= 0.000001 {
+                0.0
+            } else {
+                1.0 - ((i.to_f64() - center).abs() - min_center_dist) / center_span
+            }
+            .Random { .. } => perm[i].to_f64() / max_idx
+        }
+        let eased = ease.eval(norm.to_f32()).to_f64()
+        out.push(b + amt * eased)
+    }
+}

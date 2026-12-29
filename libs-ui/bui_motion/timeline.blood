@@ -1,0 +1,461 @@
+/// Declarative keyframe and track timeline supporting sequence, parallel, stagger, and delay (`caps: []`).
+namespace bui_motion
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+
+/// Easing function selector for declarative timelines and keyframes (20 bytes).
+@derive(Eq, Show, Copy)
+pub enum Ease {
+    Linear
+    HouseTween
+    ThemeReveal
+    EaseOutStrong
+    EaseInOutStd
+    CubicBezier { x1: f32, y1: f32, x2: f32, y2: f32 }
+}
+
+/// Evaluates `e` at normalized time `t` clamped to `[0.0, 1.0]`.
+pub fn Ease.eval(e: Ease, t: f32) -> f32 {
+    if t.is_nan() || t <= 0.0 {
+        return 0.0
+    }
+    if t >= 1.0 {
+        return 1.0
+    }
+    match e {
+        .Linear => t
+        .HouseTween => bui_tokens.ease_house_tween(t)
+        .ThemeReveal => bui_tokens.ease_theme_reveal(t)
+        .EaseOutStrong => bui_tokens.ease_out_strong(t)
+        .EaseInOutStd => bui_tokens.ease_in_out_std(t)
+        .CubicBezier { x1, y1, x2, y2 } => bui_tokens.cubic_bezier_eval(x1, y1, x2, y2, t)
+    }
+}
+
+/// Single normalized keyframe sample in `[0.0, 1.0]` with easing leading into this keyframe (28 bytes).
+@derive(Eq, Show, Copy)
+pub struct Keyframe {
+    pub t_norm: f32
+    pub value: f32
+    pub ease: Ease
+}
+
+/// Scheduled scalar track inside a `Timeline` (44 bytes).
+@derive(Eq, Show, Copy)
+pub struct TrackSpec {
+    pub start_offset_ns: u64
+    pub duration_ns: u64
+    pub from: f32
+    pub to: f32
+    pub ease: Ease
+}
+
+/// Playback direction for timelines (`Forward` or `Reverse`, 1 byte).
+@derive(Eq, Show, Copy)
+pub enum TimelineDir {
+    Forward
+    Reverse
+}
+
+/// Repeat behavior for timelines (1 byte).
+@derive(Eq, Show, Copy)
+pub enum RepeatMode {
+    Once
+    Loop
+    Yoyo
+}
+
+/// Relative or labeled placement mode for GSAP-style timeline insertion (16 bytes).
+@derive(Eq, Show, Copy)
+pub enum TrackPos {
+    End
+    AtNs { offset_ns: u64 }
+    RelEndMinus { ms: u64 }
+    RelEndPlus { ms: u64 }
+    PrevStart
+    LabelOffset { offset_ns: u64 }
+}
+
+/// Named marker inside a `Timeline` (non-`Copy` due to owned `str`).
+@derive(Eq, Show)
+pub struct TimelineLabel {
+    pub name: str
+    pub offset_ns: u64
+}
+
+/// Multi-track declarative timeline (sequence, parallel, stagger, delay, labels, seek, reverse, time_scale, repeat+yoyo).
+@derive(Eq, Show)
+pub struct Timeline {
+    pub tracks: Vec<TrackSpec>
+    pub labels: Vec<TimelineLabel>
+    pub start_ns: u64
+    pub total_duration_ns: u64
+    pub playhead_ns: u64
+    pub prev_start_ns: u64
+    pub time_scale: f32
+    pub direction: TimelineDir
+    pub repeat_count: u32
+    pub repeat_mode: RepeatMode
+}
+
+priv fn ms_to_ns_sat(ms: u64) -> u64 {
+    if ms > std.u64.MAX / NS_PER_MS {
+        std.u64.MAX
+    } else {
+        ms * NS_PER_MS
+    }
+}
+
+priv fn add_sat_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Evaluates sorted keyframes at normalized progress `t_norm` in `[0.0, 1.0]`.
+pub fn eval_keyframes(keys: [Keyframe], t_norm: f32) -> f32 {
+    if keys.len() == 0u64 {
+        return 0.0
+    }
+    if keys.len() == 1u64 || t_norm.is_nan() || t_norm <= keys[0].t_norm {
+        return keys[0].value
+    }
+    let last_idx = keys.len() - 1u64
+    if t_norm >= keys[last_idx].t_norm {
+        return keys[last_idx].value
+    }
+    for i in 1..keys.len() {
+        let prev = keys[i - 1u64]
+        let cur = keys[i]
+        if t_norm <= cur.t_norm {
+            let span = cur.t_norm - prev.t_norm
+            if span <= 0.00001 {
+                return cur.value
+            }
+            let u = cur.ease.eval((t_norm - prev.t_norm) / span)
+            return prev.value + (cur.value - prev.value) * u
+        }
+    }
+    keys[last_idx].value
+}
+
+/// Creates an empty `Timeline` anchored at `start_ns`.
+pub fn Timeline.new(start_ns: u64) -> Timeline {
+    Timeline {
+        tracks: []
+        labels: []
+        start_ns
+        total_duration_ns: 0u64
+        playhead_ns: 0u64
+        prev_start_ns: 0u64
+        time_scale: 1.0
+        direction: .Forward
+        repeat_count: 0u32
+        repeat_mode: .Once
+    }
+}
+
+/// Registers a named label at the current timeline cursor.
+pub fn Timeline.add_label(mut tl: Timeline, name: str) {
+    tl.labels.push(TimelineLabel { name: name.clone(), offset_ns: tl.total_duration_ns })
+}
+
+/// Registers a named label at an explicit offset in milliseconds.
+pub fn Timeline.add_label_at(mut tl: Timeline, name: str, offset_ms: u64) {
+    tl.labels.push(TimelineLabel { name: name.clone(), offset_ns: ms_to_ns_sat(offset_ms) })
+}
+
+/// Resolves a named label offset in nanoseconds if present.
+pub fn Timeline.label_offset_ns(tl: Timeline, name: str) -> Option<u64> {
+    for lbl in tl.labels.view_of() {
+        if lbl.name == name {
+            return .Some(lbl.offset_ns)
+        }
+    }
+    .None
+}
+
+/// Inserts a track using GSAP-style relative/labeled positioning (`End`, `RelEndMinus`, `PrevStart`, etc.).
+pub fn Timeline.at_pos(
+    mut tl: Timeline
+    pos: TrackPos
+    duration_ms: u64
+    from: f32
+    to: f32
+    ease: Ease
+) -> u64 {
+    let start_offset_ns = match pos {
+        .End => tl.total_duration_ns
+        .AtNs { offset_ns } => offset_ns
+        .RelEndMinus { ms } => {
+            let delta = ms_to_ns_sat(ms)
+            if delta >= tl.total_duration_ns { 0u64 } else { tl.total_duration_ns - delta }
+        }
+        .RelEndPlus { ms } => add_sat_u64(tl.total_duration_ns, ms_to_ns_sat(ms))
+        .PrevStart => tl.prev_start_ns
+        .LabelOffset { offset_ns } => offset_ns
+    }
+    let duration_ns = ms_to_ns_sat(duration_ms)
+    let id = tl.tracks.len()
+    tl.tracks.push(TrackSpec { start_offset_ns, duration_ns, from, to, ease })
+    tl.prev_start_ns = start_offset_ns
+    let end_ns = add_sat_u64(start_offset_ns, duration_ns)
+    if end_ns > tl.total_duration_ns {
+        tl.total_duration_ns = end_ns
+    }
+    id
+}
+
+/// Inserts a track relative to a named label (`rel_delta_ms` may be negative for overlap).
+pub fn Timeline.at_label(
+    mut tl: Timeline
+    label_name: str
+    rel_delta_ms: i64
+    duration_ms: u64
+    from: f32
+    to: f32
+    ease: Ease
+) -> u64 {
+    let base = match tl.label_offset_ns(label_name) {
+        .Some(off) => off
+        .None => tl.total_duration_ns
+    }
+    let start_offset_ns = if rel_delta_ms >= 0 {
+        add_sat_u64(base, ms_to_ns_sat(rel_delta_ms.to_u64()))
+    } else {
+        let neg_abs = if rel_delta_ms == std.i64.MIN { std.u64.MAX } else { (-rel_delta_ms).to_u64() }
+        let delta_ns = ms_to_ns_sat(neg_abs)
+        if delta_ns >= base { 0u64 } else { base - delta_ns }
+    }
+    tl.at_pos(.AtNs { offset_ns: start_offset_ns }, duration_ms, from, to, ease)
+}
+
+/// Jumps playhead directly to `offset_ns` (clamped to `[0, total_duration_ns]`).
+pub fn Timeline.seek(mut tl: Timeline, offset_ns: u64) {
+    tl.playhead_ns = if offset_ns > tl.total_duration_ns { tl.total_duration_ns } else { offset_ns }
+}
+
+/// Toggles playback direction between `Forward` and `Reverse`.
+pub fn Timeline.reverse(mut tl: Timeline) {
+    tl.direction = match tl.direction {
+        .Forward => .Reverse
+        .Reverse => .Forward
+    }
+}
+
+/// Sets explicit playback direction.
+pub fn Timeline.set_direction(mut tl: Timeline, dir: TimelineDir) {
+    tl.direction = dir
+}
+
+/// Sets live playback speed multiplier (clamped to `[0.01, 16.0]`).
+pub fn Timeline.set_time_scale(mut tl: Timeline, scale: f32) {
+    tl.time_scale = std.f32.clamp(finite_or(scale, 1.0), 0.01, 16.0)
+}
+
+/// Sets extra repeat count and repeat mode (`Once`, `Loop`, or `Yoyo`).
+pub fn Timeline.set_repeat(mut tl: Timeline, extra_repeats: u32, mode: RepeatMode) {
+    tl.repeat_count = extra_repeats
+    tl.repeat_mode = mode
+}
+
+/// Computes effective playhead offset in `[0, total_duration_ns]` accounting for `time_scale`, `repeat_count`, `Yoyo`, and `Reverse`.
+pub fn Timeline.effective_offset_ns(tl: Timeline, now_ns: u64) -> u64 {
+    let dur = tl.total_duration_ns
+    if dur == 0u64 {
+        return 0u64
+    }
+    let elapsed_raw = if now_ns <= tl.start_ns { 0u64 } else { now_ns - tl.start_ns }
+    let scaled_f = elapsed_raw.to_f64() * tl.time_scale.to_f64() + tl.playhead_ns.to_f64()
+    let total_cycles = match tl.repeat_mode {
+        .Once => 1u64
+        .Loop => tl.repeat_count.to_u64() + 1u64
+        .Yoyo => tl.repeat_count.to_u64() + 1u64
+    }
+    let max_span_f = dur.to_f64() * total_cycles.to_f64()
+    let local_ns = if scaled_f <= 0.0 {
+        0u64
+    } else if scaled_f >= max_span_f {
+        match tl.repeat_mode {
+            .Yoyo => if total_cycles % 2u64 == 0u64 { 0u64 } else { dur }
+            .Once => dur
+            .Loop => dur
+        }
+    } else {
+        let cycle_idx = (scaled_f / dur.to_f64()).to_u64()
+        let rem_f = scaled_f - cycle_idx.to_f64() * dur.to_f64()
+        let rem_ns = if rem_f <= 0.0 {
+            0u64
+        } else if rem_f >= dur.to_f64() {
+            dur
+        } else {
+            rem_f.to_u64()
+        }
+        match tl.repeat_mode {
+            .Yoyo => if cycle_idx % 2u64 == 1u64 { dur - rem_ns } else { rem_ns }
+            .Once => rem_ns
+            .Loop => rem_ns
+        }
+    }
+    match tl.direction {
+        .Forward => local_ns
+        .Reverse => dur - local_ns
+    }
+}
+
+/// Samples a track using full GSAP playback state (`time_scale`, `repeat`, `Yoyo`, `Reverse`, `seek`).
+pub fn Timeline.sample_playhead(tl: Timeline, track_id: u64, now_ns: u64, reduced: bool) -> f32 {
+    let eff = tl.effective_offset_ns(now_ns)
+    tl.sample(track_id, add_sat_u64(tl.start_ns, eff), reduced)
+}
+
+/// Returns true iff the timeline is still playing with `time_scale` and `repeat_count` applied.
+pub fn Timeline.is_playing(tl: Timeline, now_ns: u64, reduced: bool) -> bool {
+    if reduced || tl.total_duration_ns == 0u64 {
+        return false
+    }
+    let elapsed_raw = if now_ns <= tl.start_ns { 0u64 } else { now_ns - tl.start_ns }
+    let scaled_f = elapsed_raw.to_f64() * tl.time_scale.to_f64() + tl.playhead_ns.to_f64()
+    let total_cycles = match tl.repeat_mode {
+        .Once => 1u64
+        .Loop => tl.repeat_count.to_u64() + 1u64
+        .Yoyo => tl.repeat_count.to_u64() + 1u64
+    }
+    let max_span_f = tl.total_duration_ns.to_f64() * total_cycles.to_f64()
+    scaled_f < max_span_f
+}
+
+/// Re-anchors the timeline start timestamp to `now_ns`.
+pub fn Timeline.start(mut tl: Timeline, now_ns: u64) {
+    tl.start_ns = now_ns
+}
+
+/// Advances the sequential cursor by `delay_ms` without emitting a track.
+pub fn Timeline.delay(mut tl: Timeline, delay_ms: u64) {
+    tl.total_duration_ns = add_sat_u64(tl.total_duration_ns, ms_to_ns_sat(delay_ms))
+}
+
+/// Appends a track starting at the current end of the timeline and advances total duration.
+/// Returns the track index.
+pub fn Timeline.sequence(
+    mut tl: Timeline
+    duration_ms: u64
+    from: f32
+    to: f32
+    ease: Ease
+) -> u64 {
+    let start_offset_ns = tl.total_duration_ns
+    let duration_ns = ms_to_ns_sat(duration_ms)
+    let id = tl.tracks.len()
+    tl.tracks.push(TrackSpec { start_offset_ns, duration_ns, from, to, ease })
+    tl.prev_start_ns = start_offset_ns
+    tl.total_duration_ns = add_sat_u64(start_offset_ns, duration_ns)
+    id
+}
+
+/// Adds a track starting at `start_offset_ms` in parallel with existing tracks.
+/// Returns the track index.
+pub fn Timeline.parallel(
+    mut tl: Timeline
+    start_offset_ms: u64
+    duration_ms: u64
+    from: f32
+    to: f32
+    ease: Ease
+) -> u64 {
+    let start_offset_ns = ms_to_ns_sat(start_offset_ms)
+    let duration_ns = ms_to_ns_sat(duration_ms)
+    let id = tl.tracks.len()
+    tl.tracks.push(TrackSpec { start_offset_ns, duration_ns, from, to, ease })
+    tl.prev_start_ns = start_offset_ns
+    let end_ns = add_sat_u64(start_offset_ns, duration_ns)
+    if end_ns > tl.total_duration_ns {
+        tl.total_duration_ns = end_ns
+    }
+    id
+}
+
+/// Adds `count` staggered tracks spaced by `step_ms` starting from the current cursor.
+/// Returns the assigned track indices.
+pub fn Timeline.stagger(
+    mut tl: Timeline
+    count: u64
+    step_ms: u64
+    duration_ms: u64
+    from: f32
+    to: f32
+    ease: Ease
+) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.with_capacity(count)
+    let base_ns = tl.total_duration_ns
+    let step_ns = ms_to_ns_sat(step_ms)
+    let duration_ns = ms_to_ns_sat(duration_ms)
+    let max_end = base_ns
+    for i in 0..count {
+        let offset_ns = add_sat_u64(base_ns, if i > 0u64 && step_ns > std.u64.MAX / i { std.u64.MAX } else { i * step_ns })
+        let id = tl.tracks.len()
+        tl.tracks.push(TrackSpec { start_offset_ns: offset_ns, duration_ns, from, to, ease })
+        tl.prev_start_ns = offset_ns
+        ids.push(id)
+        let end_ns = add_sat_u64(offset_ns, duration_ns)
+        if end_ns > max_end {
+            max_end = end_ns
+        }
+    }
+    tl.total_duration_ns = max_end
+    ids
+}
+
+priv fn sample_track(tr: TrackSpec, start_ns: u64, now_ns: u64, reduced: bool) -> f32 {
+    if reduced {
+        return tr.to
+    }
+    let tr_start = add_sat_u64(start_ns, tr.start_offset_ns)
+    if now_ns < tr_start {
+        return tr.from
+    }
+    if tr.duration_ns == 0u64 {
+        return tr.to
+    }
+    if now_ns == tr_start {
+        return tr.from
+    }
+    let elapsed = now_ns - tr_start
+    if elapsed >= tr.duration_ns {
+        return tr.to
+    }
+    let raw_t = (elapsed.to_f64() / tr.duration_ns.to_f64()).to_f32()
+    let u = tr.ease.eval(raw_t)
+    tr.from + (tr.to - tr.from) * u
+}
+
+/// Samples a single track at `now_ns` (returns final `to` value immediately when `reduced` is true).
+pub fn Timeline.sample(tl: Timeline, track_id: u64, now_ns: u64, reduced: bool) -> f32 {
+    match tl.tracks.get_view(track_id) {
+        .Some(tr) => sample_track(tr, tl.start_ns, now_ns, reduced)
+        .None => 0.0
+    }
+}
+
+/// Samples every track into `out` (reusing its allocation across frames).
+pub fn Timeline.sample_all(tl: Timeline, now_ns: u64, reduced: bool, mut out: Vec<f32>) {
+    out.clear()
+    for tr in tl.tracks.view_of() {
+        out.push(sample_track(tr, tl.start_ns, now_ns, reduced))
+    }
+}
+
+/// Returns true iff any track is still in progress at `now_ns` (false at rest and under reduced motion).
+pub fn Timeline.is_active(tl: Timeline, now_ns: u64, reduced: bool) -> bool {
+    if reduced || tl.total_duration_ns == 0u64 {
+        return false
+    }
+    now_ns < add_sat_u64(tl.start_ns, tl.total_duration_ns)
+}
+
+/// Returns total timeline duration in nanoseconds.
+pub fn Timeline.duration_ns(tl: Timeline) -> u64 {
+    tl.total_duration_ns
+}

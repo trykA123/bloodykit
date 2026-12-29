@@ -1,0 +1,535 @@
+/// Full GSAP Ease Pack: `CustomEase` SVG cubic-bezier parser, `RoughEase`, `SlowMo`, `ExpoScaleEase`, `SteppedEase` (`caps: []`).
+namespace bui_motion
+
+/// Single 2D cubic Bezier segment for `CustomEase` (`32` bytes).
+@derive(Eq, Show, Copy)
+pub struct CubicSeg {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub x2: f32
+    pub y2: f32
+    pub x3: f32
+    pub y3: f32
+}
+
+/// Parsed multi-segment SVG cubic-bezier easing curve (non-`Copy`).
+@derive(Eq, Show)
+pub struct CustomEase {
+    pub segments: Vec<CubicSeg>
+}
+
+/// Envelope taper applied to `RoughEase` interior points (`1` byte).
+@derive(Eq, Show, Copy)
+pub enum TaperMode {
+    None
+    In
+    Out
+    Both
+}
+
+/// Clamping policy for `RoughEase` outputs (`1` byte).
+@derive(Eq, Show, Copy)
+pub enum RoughClamp {
+    Unclamped
+    Clamped
+}
+
+/// Output curve mode for `SlowMo` (`1` byte).
+@derive(Eq, Show, Copy)
+pub enum SlowMoMode {
+    Standard
+    Yoyo
+}
+
+/// Seeded jagged/glitchy procedural easing curve (non-`Copy`).
+@derive(Eq, Show)
+pub struct RoughEase {
+    pub xs: Vec<f32>
+    pub ys: Vec<f32>
+}
+
+priv fn is_svg_sep(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 44u8
+}
+
+priv fn is_svg_cmd(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn skip_svg_sep(s: str, start_pos: u64) -> u64 {
+    let n = s.len()
+    let pos = start_pos
+    while pos < n && is_svg_sep(s.byte(pos)) {
+        pos += 1u64
+    }
+    pos
+}
+
+priv fn read_svg_num(s: str, mut pos: u64) -> f32 fails { std.Malformed } {
+    pos = skip_svg_sep(s, pos)
+    let n = s.len()
+    if pos >= n {
+        fail std.Malformed { at: pos }
+    }
+    let start = pos
+    if s.byte(pos) == 43u8 || s.byte(pos) == 45u8 {
+        pos += 1u64
+    }
+    let saw_digit = false
+    while pos < n && s.byte(pos) >= 48u8 && s.byte(pos) <= 57u8 {
+        saw_digit = true
+        pos += 1u64
+    }
+    if pos < n && s.byte(pos) == 46u8 {
+        pos += 1u64
+        while pos < n && s.byte(pos) >= 48u8 && s.byte(pos) <= 57u8 {
+            saw_digit = true
+            pos += 1u64
+        }
+    }
+    if !saw_digit {
+        fail std.Malformed { at: start }
+    }
+    if pos < n && (s.byte(pos) == 101u8 || s.byte(pos) == 69u8) {
+        let exp_pos = pos + 1u64
+        if exp_pos < n && (s.byte(exp_pos) == 43u8 || s.byte(exp_pos) == 45u8) {
+            exp_pos += 1u64
+        }
+        let saw_exp = false
+        while exp_pos < n && s.byte(exp_pos) >= 48u8 && s.byte(exp_pos) <= 57u8 {
+            saw_exp = true
+            exp_pos += 1u64
+        }
+        if saw_exp {
+            pos = exp_pos
+        } else {
+            fail std.Malformed { at: start }
+        }
+    }
+    let tok = s[start..pos].clone()
+    let v = std.num.parse_f64(tok) catch { _ => fail std.Malformed { at: start } }
+    if !v.is_finite() {
+        fail std.Malformed { at: start }
+    }
+    v.to_f32()
+}
+
+priv fn push_line_seg(mut segs: Vec<CubicSeg>, x0: f32, y0: f32, x3: f32, y3: f32) {
+    let x1 = x0 + (x3 - x0) / 3.0
+    let y1 = y0 + (y3 - y0) / 3.0
+    let x2 = x0 + (x3 - x0) * (2.0 / 3.0)
+    let y2 = y0 + (y3 - y0) * (2.0 / 3.0)
+    segs.push(CubicSeg { x0, y0, x1, y1, x2, y2, x3, y3 })
+}
+
+/// Parses an SVG cubic-bezier easing path string (supports `M`/`m`, `C`/`c`, `S`/`s`, `L`/`l`, `H`/`h`, `V`/`v`, `Z`/`z`).
+pub fn CustomEase.parse(path: str) -> CustomEase fails { std.Malformed } {
+    let n = path.len()
+    let pos: u64 = 0u64
+    let cmd: u8 = 0u8
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let last_cx2: f32 = 0.0
+    let last_cy2: f32 = 0.0
+    let prev_was_cubic = false
+    let has_move = false
+    let segments: Vec<CubicSeg> = []
+
+    loop {
+        pos = skip_svg_sep(path, pos)
+        if pos >= n {
+            break
+        }
+        let ch = path.byte(pos)
+        if is_svg_cmd(ch) {
+            cmd = ch
+            pos += 1u64
+        } else if cmd == 0u8 {
+            fail std.Malformed { at: pos }
+        }
+        // Implicit repeat rules: after M/m repeat as L/l.
+        match cmd {
+            77u8 => { // 'M'
+                let x = read_svg_num(path, mut pos)?
+                let y = read_svg_num(path, mut pos)?
+                cx = x
+                cy = y
+                sx = x
+                sy = y
+                has_move = true
+                prev_was_cubic = false
+                cmd = 76u8
+            }
+            109u8 => { // 'm'
+                let dx = read_svg_num(path, mut pos)?
+                let dy = read_svg_num(path, mut pos)?
+                cx += dx
+                cy += dy
+                sx = cx
+                sy = cy
+                has_move = true
+                prev_was_cubic = false
+                cmd = 108u8
+            }
+            67u8 => { // 'C'
+                if !has_move { fail std.Malformed { at: pos } }
+                let x1 = read_svg_num(path, mut pos)?
+                let y1 = read_svg_num(path, mut pos)?
+                let x2 = read_svg_num(path, mut pos)?
+                let y2 = read_svg_num(path, mut pos)?
+                let x3 = read_svg_num(path, mut pos)?
+                let y3 = read_svg_num(path, mut pos)?
+                segments.push(CubicSeg { x0: cx, y0: cy, x1, y1, x2, y2, x3, y3 })
+                last_cx2 = x2
+                last_cy2 = y2
+                cx = x3
+                cy = y3
+                prev_was_cubic = true
+            }
+            99u8 => { // 'c'
+                if !has_move { fail std.Malformed { at: pos } }
+                let x1 = cx + read_svg_num(path, mut pos)?
+                let y1 = cy + read_svg_num(path, mut pos)?
+                let x2 = cx + read_svg_num(path, mut pos)?
+                let y2 = cy + read_svg_num(path, mut pos)?
+                let x3 = cx + read_svg_num(path, mut pos)?
+                let y3 = cy + read_svg_num(path, mut pos)?
+                segments.push(CubicSeg { x0: cx, y0: cy, x1, y1, x2, y2, x3, y3 })
+                last_cx2 = x2
+                last_cy2 = y2
+                cx = x3
+                cy = y3
+                prev_was_cubic = true
+            }
+            83u8 => { // 'S'
+                if !has_move { fail std.Malformed { at: pos } }
+                let x1 = if prev_was_cubic { 2.0 * cx - last_cx2 } else { cx }
+                let y1 = if prev_was_cubic { 2.0 * cy - last_cy2 } else { cy }
+                let x2 = read_svg_num(path, mut pos)?
+                let y2 = read_svg_num(path, mut pos)?
+                let x3 = read_svg_num(path, mut pos)?
+                let y3 = read_svg_num(path, mut pos)?
+                segments.push(CubicSeg { x0: cx, y0: cy, x1, y1, x2, y2, x3, y3 })
+                last_cx2 = x2
+                last_cy2 = y2
+                cx = x3
+                cy = y3
+                prev_was_cubic = true
+            }
+            115u8 => { // 's'
+                if !has_move { fail std.Malformed { at: pos } }
+                let x1 = if prev_was_cubic { 2.0 * cx - last_cx2 } else { cx }
+                let y1 = if prev_was_cubic { 2.0 * cy - last_cy2 } else { cy }
+                let x2 = cx + read_svg_num(path, mut pos)?
+                let y2 = cy + read_svg_num(path, mut pos)?
+                let x3 = cx + read_svg_num(path, mut pos)?
+                let y3 = cy + read_svg_num(path, mut pos)?
+                segments.push(CubicSeg { x0: cx, y0: cy, x1, y1, x2, y2, x3, y3 })
+                last_cx2 = x2
+                last_cy2 = y2
+                cx = x3
+                cy = y3
+                prev_was_cubic = true
+            }
+            76u8 => { // 'L'
+                if !has_move { fail std.Malformed { at: pos } }
+                let x3 = read_svg_num(path, mut pos)?
+                let y3 = read_svg_num(path, mut pos)?
+                push_line_seg(mut segments, cx, cy, x3, y3)
+                cx = x3
+                cy = y3
+                prev_was_cubic = false
+            }
+            108u8 => { // 'l'
+                if !has_move { fail std.Malformed { at: pos } }
+                let x3 = cx + read_svg_num(path, mut pos)?
+                let y3 = cy + read_svg_num(path, mut pos)?
+                push_line_seg(mut segments, cx, cy, x3, y3)
+                cx = x3
+                cy = y3
+                prev_was_cubic = false
+            }
+            72u8 => { // 'H'
+                if !has_move { fail std.Malformed { at: pos } }
+                let x3 = read_svg_num(path, mut pos)?
+                push_line_seg(mut segments, cx, cy, x3, cy)
+                cx = x3
+                prev_was_cubic = false
+            }
+            104u8 => { // 'h'
+                if !has_move { fail std.Malformed { at: pos } }
+                let x3 = cx + read_svg_num(path, mut pos)?
+                push_line_seg(mut segments, cx, cy, x3, cy)
+                cx = x3
+                prev_was_cubic = false
+            }
+            86u8 => { // 'V'
+                if !has_move { fail std.Malformed { at: pos } }
+                let y3 = read_svg_num(path, mut pos)?
+                push_line_seg(mut segments, cx, cy, cx, y3)
+                cy = y3
+                prev_was_cubic = false
+            }
+            118u8 => { // 'v'
+                if !has_move { fail std.Malformed { at: pos } }
+                let y3 = cy + read_svg_num(path, mut pos)?
+                push_line_seg(mut segments, cx, cy, cx, y3)
+                cy = y3
+                prev_was_cubic = false
+            }
+            90u8 => { // 'Z'
+                if !has_move { fail std.Malformed { at: pos } }
+                push_line_seg(mut segments, cx, cy, sx, sy)
+                cx = sx
+                cy = sy
+                prev_was_cubic = false
+                cmd = 0u8
+            }
+            122u8 => { // 'z'
+                if !has_move { fail std.Malformed { at: pos } }
+                push_line_seg(mut segments, cx, cy, sx, sy)
+                cx = sx
+                cy = sy
+                prev_was_cubic = false
+                cmd = 0u8
+            }
+            _ => {
+                fail std.Malformed { at: pos - 1u64 }
+            }
+        }
+    }
+
+    if segments.len() == 0u64 {
+        fail std.Malformed { at: n }
+    }
+    CustomEase { segments }
+}
+
+priv fn cubic_1d(p0: f32, p1: f32, p2: f32, p3: f32, u: f32) -> f32 {
+    let inv = 1.0 - u
+    inv * inv * inv * p0 + 3.0 * inv * inv * u * p1 + 3.0 * inv * u * u * p2 + u * u * u * p3
+}
+
+priv fn cubic_1d_deriv(p0: f32, p1: f32, p2: f32, p3: f32, u: f32) -> f32 {
+    let inv = 1.0 - u
+    3.0 * inv * inv * (p1 - p0) + 6.0 * inv * u * (p2 - p1) + 3.0 * u * u * (p3 - p2)
+}
+
+/// Evaluates `CustomEase` at normalized progress `t` in `[0.0, 1.0]` using Newton-Raphson with bisection safeguard.
+/// Output `y` is intentionally unclamped so overshoot curves above `1.0` or below `0.0` are preserved.
+pub fn CustomEase.eval(ce: CustomEase, t: f32) -> f32 {
+    let count = ce.segments.len()
+    if count == 0u64 {
+        return std.f32.clamp(finite_or(t, 0.0), 0.0, 1.0)
+    }
+    let x = std.f32.clamp(finite_or(t, 0.0), 0.0, 1.0)
+    if x <= 0.0 {
+        return ce.segments[0].y0
+    }
+    if x >= 1.0 {
+        return ce.segments[count - 1u64].y3
+    }
+
+    let chosen = for seg in ce.segments.view_of() {
+        let seg_lo = std.f32.min(seg.x0, seg.x3)
+        let seg_hi = std.f32.max(seg.x0, seg.x3)
+        if x >= seg_lo && x <= seg_hi {
+            break seg
+        }
+    } else {
+        if x <= ce.segments[0].x0 {
+            return ce.segments[0].y0
+        }
+        return ce.segments[count - 1u64].y3
+    }
+
+    let span = chosen.x3 - chosen.x0
+    if span.abs() <= 0.000001 {
+        return chosen.y3
+    }
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let u = std.f32.clamp((x - chosen.x0) / span, 0.0, 1.0)
+    for _ in 0..16 {
+        let cur_x = cubic_1d(chosen.x0, chosen.x1, chosen.x2, chosen.x3, u)
+        let err = cur_x - x
+        if err.abs() < 0.000005 {
+            break
+        }
+        if span >= 0.0 {
+            if err < 0.0 { lo = u } else { hi = u }
+        } else {
+            if err > 0.0 { lo = u } else { hi = u }
+        }
+        let dx = cubic_1d_deriv(chosen.x0, chosen.x1, chosen.x2, chosen.x3, u)
+        if dx.abs() > 0.00005 {
+            let next_u = u - err / dx
+            if next_u > lo && next_u < hi {
+                u = next_u
+                continue
+            }
+        }
+        u = 0.5 * (lo + hi)
+    }
+    cubic_1d(chosen.y0, chosen.y1, chosen.y2, chosen.y3, u)
+}
+
+/// Generates a deterministic seeded `RoughEase` curve anchored at `(0, 0)` and `(1, 1)`.
+pub fn RoughEase.new(
+    points: u32
+    strength: f32
+    clamp_mode: RoughClamp
+    taper: TaperMode
+    seed: u64
+) -> RoughEase {
+    let n = if points < 2u32 {
+        2u32
+    } else if points > 128u32 {
+        128u32
+    } else {
+        points
+    }
+    let st = std.f32.max(finite_or(strength, 1.0), 0.0)
+    let rng = Seed.new(seed)
+    let xs: Vec<f32> = Vec.with_capacity(n.to_u64() + 2u64)
+    let ys: Vec<f32> = Vec.with_capacity(n.to_u64() + 2u64)
+    xs.push(0.0)
+    ys.push(0.0)
+
+    let denom = (n + 1u32).to_f32()
+    for i in 1..=n {
+        let base_t = i.to_f32() / denom
+        let env = match taper {
+            .None => 1.0
+            .In => 1.0 - base_t
+            .Out => base_t
+            .Both => std.f32.sin(std.f32.PI * base_t)
+        }
+        let jitter_x = (rng.next_f32_unit() - 0.5) * (0.45 / denom)
+        let x = std.f32.clamp(base_t + jitter_x, 0.001, 0.999)
+        let jitter_y = (rng.next_f32_unit() * 2.0 - 1.0) * 0.35 * st * env
+        let raw_y = base_t + jitter_y
+        let y = match clamp_mode {
+            .Clamped => std.f32.clamp(raw_y, 0.0, 1.0)
+            .Unclamped => raw_y
+        }
+        xs.push(x)
+        ys.push(y)
+    }
+
+    xs.push(1.0)
+    ys.push(1.0)
+
+    // Insertion sort interior knots by x to guarantee monotonicity.
+    let total = xs.len()
+    for i in 2..total {
+        let kx = xs[i]
+        let ky = ys[i]
+        let j = i
+        while j > 1u64 && xs[j - 1u64] > kx {
+            xs[j] = xs[j - 1u64]
+            ys[j] = ys[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = kx
+        ys[j] = ky
+    }
+
+    RoughEase { xs, ys }
+}
+
+/// Evaluates `RoughEase` at normalized progress `t` in `[0.0, 1.0]`.
+pub fn RoughEase.eval(re: RoughEase, t: f32) -> f32 {
+    let n = re.xs.len()
+    if n < 2u64 {
+        return std.f32.clamp(finite_or(t, 0.0), 0.0, 1.0)
+    }
+    let u = std.f32.clamp(finite_or(t, 0.0), 0.0, 1.0)
+    if u <= 0.0 {
+        return re.ys[0]
+    }
+    if u >= 1.0 {
+        return re.ys[n - 1u64]
+    }
+    for i in 1..n {
+        if u <= re.xs[i] {
+            let x0 = re.xs[i - 1u64]
+            let x1 = re.xs[i]
+            let span = x1 - x0
+            if span <= 0.000001 {
+                return re.ys[i]
+            }
+            let frac = (u - x0) / span
+            return std.f32.lerp(re.ys[i - 1u64], re.ys[i], frac)
+        }
+    }
+    re.ys[n - 1u64]
+}
+
+/// Evaluates GSAP `SlowMo.ease(linear_ratio, power, yoyo_mode)` at `t` in `[0.0, 1.0]`.
+pub fn slow_mo(t: f32, linear_ratio: f32, power: f32, mode: SlowMoMode) -> f32 {
+    let p_in = std.f32.clamp(finite_or(t, 0.0), 0.0, 1.0)
+    if p_in <= 0.0 {
+        return 0.0
+    }
+    if p_in >= 1.0 {
+        return match mode {
+            .Yoyo => 0.0
+            .Standard => 1.0
+        }
+    }
+    let ratio = std.f32.clamp(finite_or(linear_ratio, 0.7), 0.0, 1.0)
+    let p1 = (1.0 - ratio) * 0.5
+    let p2 = p1 + ratio
+    let pow_v = if ratio >= 1.0 { 0.0 } else { std.f32.max(finite_or(power, 0.7), 0.0) }
+    let r = p_in + (0.5 - p_in) * pow_v
+
+    if p_in < p1 {
+        let q = if p1 <= 1e-12 { 0.0 } else { 1.0 - p_in / p1 }
+        match mode {
+            .Yoyo => 1.0 - q * q
+            .Standard => r - q * q * q * q * r
+        }
+    } else if p_in > p2 {
+        let q = if p1 <= 1e-12 { 1.0 } else { (p_in - p2) / p1 }
+        match mode {
+            .Yoyo => if p_in >= 1.0 { 0.0 } else { 1.0 - q * q }
+            .Standard => r + (p_in - r) * q * q * q * q
+        }
+    } else {
+        match mode {
+            .Yoyo => 1.0
+            .Standard => r
+        }
+    }
+}
+
+/// Evaluates GSAP `ExpoScaleEase(start_scale, end_scale)` for perceptually constant zoom velocity.
+pub fn expo_scale(t: f32, start_scale: f32, end_scale: f32) -> f32 {
+    let u = std.f32.clamp(finite_or(t, 0.0), 0.0, 1.0)
+    if u <= 0.0 { return 0.0 }
+    if u >= 1.0 { return 1.0 }
+    let a = std.f32.max(finite_or(start_scale, 0.5), 0.0001)
+    let b = std.f32.max(finite_or(end_scale, 2.0), 0.0001)
+    let diff = b - a
+    if diff.abs() <= 0.000001 {
+        return u
+    }
+    let v1 = std.f32.ln(a)
+    let v2 = std.f32.ln(b) - v1
+    (std.f32.exp(v1 + v2 * u) - a) / diff
+}
+
+/// Evaluates GSAP `SteppedEase` (`steps(n)`) quantized into `steps` discrete intervals.
+pub fn stepped_ease(t: f32, steps: u32) -> f32 {
+    let u = std.f32.clamp(finite_or(t, 0.0), 0.0, 1.0)
+    if u <= 0.0 { return 0.0 }
+    if u >= 1.0 { return 1.0 }
+    let n = if steps == 0u32 { 1u64 } else { steps.to_u64() }
+    let idx = (u.to_f64() * n.to_f64()).to_u64()
+    if idx >= n { 1.0 } else { (idx.to_f64() / n.to_f64()).to_f32() }
+}

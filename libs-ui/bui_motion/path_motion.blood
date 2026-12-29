@@ -1,0 +1,193 @@
+/// Cubic Bezier arc-length LUT, stroke-dash reveal, contour morph, and text-on-path pose (`caps: []`).
+namespace bui_motion
+
+/// 2D point in logical pixels (8 bytes).
+@derive(Eq, Show, Copy)
+pub struct Point2 {
+    pub x: f32
+    pub y: f32
+}
+
+/// Single sample along a parameterized path with cumulative arc length `s` and unit tangent `(tx, ty)` (20 bytes).
+@derive(Eq, Show, Copy)
+pub struct PathSample {
+    pub s: f32
+    pub x: f32
+    pub y: f32
+    pub tx: f32
+    pub ty: f32
+}
+
+/// 2D cubic Bezier curve defined by four control points (32 bytes).
+@derive(Eq, Show, Copy)
+pub struct CubicBezier2D {
+    pub p0: Point2
+    pub p1: Point2
+    pub p2: Point2
+    pub p3: Point2
+}
+
+/// Monotonic arc-length lookup table for constant-speed path evaluation and text-on-path layout.
+@derive(Eq, Show)
+pub struct PathLut {
+    pub samples: Vec<PathSample>
+    pub total_len: f32
+}
+
+priv fn unit_vec(dx: f32, dy: f32) -> (f32, f32) {
+    let len = std.f32.hypot(dx, dy)
+    if len <= 0.00001 || !len.is_finite() {
+        (1.0, 0.0)
+    } else {
+        (dx / len, dy / len)
+    }
+}
+
+/// Evaluates position on cubic Bezier `c` at curve parameter `u` in `[0.0, 1.0]`.
+pub fn eval_cubic(c: CubicBezier2D, u: f32) -> Point2 {
+    let t = std.f32.clamp(finite_or(u, 0.0), 0.0, 1.0)
+    let inv = 1.0 - t
+    let w0 = inv * inv * inv
+    let w1 = 3.0 * inv * inv * t
+    let w2 = 3.0 * inv * t * t
+    let w3 = t * t * t
+    Point2 {
+        x: w0 * c.p0.x + w1 * c.p1.x + w2 * c.p2.x + w3 * c.p3.x
+        y: w0 * c.p0.y + w1 * c.p1.y + w2 * c.p2.y + w3 * c.p3.y
+    }
+}
+
+/// Evaluates unit tangent `(tx, ty)` on cubic Bezier `c` at parameter `u` in `[0.0, 1.0]`.
+/// Falls back to second-derivative / chord direction at degenerate endpoints where `p0 == p1` or `p2 == p3`.
+pub fn eval_cubic_tangent(c: CubicBezier2D, u: f32) -> (f32, f32) {
+    let t = std.f32.clamp(finite_or(u, 0.0), 0.0, 1.0)
+    let inv = 1.0 - t
+    let a = 3.0 * inv * inv
+    let b = 6.0 * inv * t
+    let d = 3.0 * t * t
+    let dx = a * (c.p1.x - c.p0.x) + b * (c.p2.x - c.p1.x) + d * (c.p3.x - c.p2.x)
+    let dy = a * (c.p1.y - c.p0.y) + b * (c.p2.y - c.p1.y) + d * (c.p3.y - c.p2.y)
+    let len = std.f32.hypot(dx, dy)
+    if len > 0.00001 && len.is_finite() {
+        return (dx / len, dy / len)
+    }
+    if t <= 0.0001 {
+        let d2x = c.p2.x - c.p0.x
+        let d2y = c.p2.y - c.p0.y
+        let l2 = std.f32.hypot(d2x, d2y)
+        if l2 > 0.00001 && l2.is_finite() {
+            return (d2x / l2, d2y / l2)
+        }
+    } else if t >= 0.9999 {
+        let d2x = c.p3.x - c.p1.x
+        let d2y = c.p3.y - c.p1.y
+        let l2 = std.f32.hypot(d2x, d2y)
+        if l2 > 0.00001 && l2.is_finite() {
+            return (d2x / l2, d2y / l2)
+        }
+    }
+    unit_vec(c.p3.x - c.p0.x, c.p3.y - c.p0.y)
+}
+
+/// Builds a monotonic arc-length lookup table with `segments + 1` samples (`segments` clamped to `[2, 512]`).
+pub fn build_cubic_lut(c: CubicBezier2D, segments: u32) -> PathLut {
+    let n = if segments < 2u32 {
+        2u32
+    } else if segments > 512u32 {
+        512u32
+    } else {
+        segments
+    }
+    let samples: Vec<PathSample> = Vec.with_capacity(n.to_u64() + 1u64)
+    let total: f32 = 0.0
+    let prev = eval_cubic(c, 0.0)
+    let (tx0, ty0) = eval_cubic_tangent(c, 0.0)
+    samples.push(PathSample { s: 0.0, x: prev.x, y: prev.y, tx: tx0, ty: ty0 })
+
+    for i in 1..=n {
+        let u = i.to_f32() / n.to_f32()
+        let pt = eval_cubic(c, u)
+        let seg_len = std.f32.hypot(pt.x - prev.x, pt.y - prev.y)
+        if seg_len.is_finite() && seg_len > 0.0 {
+            total += seg_len
+        }
+        let (tx, ty) = eval_cubic_tangent(c, u)
+        samples.push(PathSample { s: total, x: pt.x, y: pt.y, tx, ty })
+        prev = pt
+    }
+    PathLut { samples, total_len: total }
+}
+
+/// Returns total sampled arc length of `lut`.
+pub fn PathLut.total_length(lut: PathLut) -> f32 {
+    lut.total_len
+}
+
+/// Binary-searches `lut` at arc distance `dist` and returns `(x, y, tx, ty)` with unit tangent.
+pub fn PathLut.eval_at_distance(lut: PathLut, dist: f32) -> (f32, f32, f32, f32) {
+    let count = lut.samples.len()
+    if count == 0u64 {
+        return (0.0, 0.0, 1.0, 0.0)
+    }
+    if count == 1u64 || dist.is_nan() || dist <= 0.0 {
+        let s0 = lut.samples[0]
+        return (s0.x, s0.y, s0.tx, s0.ty)
+    }
+    let last_idx = count - 1u64
+    if dist >= lut.total_len {
+        let sn = lut.samples[last_idx]
+        return (sn.x, sn.y, sn.tx, sn.ty)
+    }
+
+    let lo: u64 = 0u64
+    let hi: u64 = last_idx
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if lut.samples[mid].s <= dist {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let a = lut.samples[lo]
+    let b = lut.samples[hi]
+    let span = b.s - a.s
+    if span <= 0.00001 {
+        return (a.x, a.y, a.tx, a.ty)
+    }
+    let t = std.f32.clamp((dist - a.s) / span, 0.0, 1.0)
+    let x = std.f32.lerp(a.x, b.x, t)
+    let y = std.f32.lerp(a.y, b.y, t)
+    let (tx, ty) = unit_vec(std.f32.lerp(a.tx, b.tx, t), std.f32.lerp(a.ty, b.ty, t))
+    (x, y, tx, ty)
+}
+
+/// Computes SVG/vector `(dash_len, dash_offset)` for progressive stroke drawing at `progress` in `[0.0, 1.0]`.
+pub fn stroke_dash(total_len: f32, progress: f32) -> (f32, f32) {
+    let len = std.f32.max(finite_or(total_len, 0.0), 0.0)
+    let p = std.f32.clamp(finite_or(progress, 0.0), 0.0, 1.0)
+    (len, len * (1.0 - p))
+}
+
+/// Interpolates equal-count contours `a` and `b` at progress `t` in `[0.0, 1.0]`, writing into reusable `out`.
+pub fn morph_contour(a: [Point2], b: [Point2], t: f32, mut out: Vec<Point2>) {
+    out.clear()
+    let u = std.f32.clamp(finite_or(t, 0.0), 0.0, 1.0)
+    let count = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..count {
+        out.push(Point2 {
+            x: std.f32.lerp(a[i].x, b[i].x, u)
+            y: std.f32.lerp(a[i].y, b[i].y, u)
+        })
+    }
+}
+
+/// Computes glyph `(x, y, angle_rad)` seated on `lut` at distance `glyph_s`, offset along normal by `baseline_offset`.
+pub fn text_on_path_pose(lut: PathLut, glyph_s: f32, baseline_offset: f32) -> (f32, f32, f32) {
+    let (px, py, tx, ty) = lut.eval_at_distance(glyph_s)
+    let off = finite_or(baseline_offset, 0.0)
+    // Left-hand unit normal (-ty, tx) shifts glyph perpendicular to path tangent.
+    let nx = -ty
+    let ny = tx
+    (px + nx * off, py + ny * off, std.f32.atan2(ty, tx))
+}

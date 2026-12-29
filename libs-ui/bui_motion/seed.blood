@@ -1,0 +1,60 @@
+/// Deterministic SplitMix64 PRNG for reproducible procedural motion, stagger jitter, and noise (`caps: []`).
+namespace bui_motion
+
+priv const SPLITMIX_INC: u64 = 0x9e37_79b9_7f4a_7c15u64
+priv const SPLITMIX_M1: u64 = 0xbf58_476d_1ce4_e5b9u64
+priv const SPLITMIX_M2: u64 = 0x94d0_49bb_1331_11ebu64
+
+/// Deterministic 64-bit SplitMix64 stream seed (8 bytes).
+@derive(Eq, Show, Copy)
+pub struct Seed {
+    pub state: u64
+}
+
+@overflow(wrap)
+priv fn splitmix64_mix(x: u64) -> u64 {
+    let z = x
+    z = (z ^ (z >> 30)) * SPLITMIX_M1
+    z = (z ^ (z >> 27)) * SPLITMIX_M2
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+priv fn advance_state(state: u64, inc: u64) -> u64 {
+    state + inc
+}
+
+/// Creates a deterministic `Seed` from `raw`.
+pub fn Seed.new(raw: u64) -> Seed {
+    Seed { state: raw }
+}
+
+/// Advances the stream and returns the next uniformly distributed `u64`.
+pub fn Seed.next_u64(mut s: Seed) -> u64 {
+    s.state = advance_state(s.state, SPLITMIX_INC)
+    splitmix64_mix(s.state)
+}
+
+/// Advances the stream and returns the next uniformly distributed `u32` (high 32 bits).
+pub fn Seed.next_u32(mut s: Seed) -> u32 {
+    (s.next_u64() >> 32).to_u32()
+}
+
+/// Advances the stream and returns a uniform `f32` in `[0.0, 1.0)` (24-bit mantissa precision).
+pub fn Seed.next_f32_unit(mut s: Seed) -> f32 {
+    let top24 = (s.next_u64() >> 40).to_u32()
+    top24.to_f32() / 16777216.0
+}
+
+/// Advances the stream and returns a uniform `f32` in `[lo, hi)`.
+pub fn Seed.next_f32_range(mut s: Seed, lo: f32, hi: f32) -> f32 {
+    let a = if lo.is_finite() { lo } else { 0.0 }
+    let b = if hi.is_finite() { hi } else { a }
+    a + (b - a) * s.next_f32_unit()
+}
+
+/// Derives an independent child stream without mutating `s`, keyed by `tag`.
+pub fn Seed.derive(s: Seed, tag: u64) -> Seed {
+    let mixed = splitmix64_mix(s.state ^ splitmix64_mix(advance_state(tag, SPLITMIX_INC)))
+    Seed { state: mixed }
+}

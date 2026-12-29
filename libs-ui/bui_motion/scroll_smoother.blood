@@ -1,0 +1,160 @@
+/// GSAP-style `ScrollSmoother` container damping, `data-speed` parallax, and `data-lag` trailing (`caps: []`).
+namespace bui_motion
+
+/// Input device selector for `ScrollSmoother` (`1` byte).
+@derive(Eq, Show, Copy)
+pub enum ScrollInputMode {
+    Desktop
+    Touch
+}
+
+/// Optional clamp guard for `smoother_speed_offset` (`1` byte).
+@derive(Eq, Show, Copy)
+pub enum SpeedClampMode {
+    Unclamped
+    Clamped
+}
+
+/// Smooth-scrolling container state with desktop/touch damping and rest snapping (`24` bytes).
+@derive(Eq, Show, Copy)
+pub struct ScrollSmoother {
+    pub current_y: f32
+    pub target_y: f32
+    pub velocity_y: f32
+    pub smooth_sec: f32
+    pub smooth_touch_sec: f32
+    pub eps: f32
+}
+
+/// Per-element `data-lag` exponential trailing tracker (`12` bytes).
+@derive(Eq, Show, Copy)
+pub struct LagTracker {
+    pub current_y: f32
+    pub lag_sec: f32
+    pub eps: f32
+}
+
+/// Creates a resting `ScrollSmoother` at `y = 0.0`.
+pub fn ScrollSmoother.new(smooth_sec: f32, smooth_touch_sec: f32) -> ScrollSmoother {
+    ScrollSmoother {
+        current_y: 0.0
+        target_y: 0.0
+        velocity_y: 0.0
+        smooth_sec: std.f32.clamp(finite_or(smooth_sec, 0.25), 0.0, 4.0)
+        smooth_touch_sec: std.f32.clamp(finite_or(smooth_touch_sec, 0.08), 0.0, 4.0)
+        eps: 0.05
+    }
+}
+
+/// Updates target scroll offset (jumps instantly under `MotionMode.Reduced`).
+pub fn ScrollSmoother.set_target(mut ss: ScrollSmoother, next_y: f32, mode: MotionMode) {
+    let y = finite_or(next_y, ss.target_y)
+    ss.target_y = y
+    if mode == .Reduced {
+        ss.current_y = y
+        ss.velocity_y = 0.0
+    }
+}
+
+/// Returns true iff `current_y` has settled within `eps` of `target_y`.
+pub fn ScrollSmoother.is_settled(ss: ScrollSmoother) -> bool {
+    (ss.target_y - ss.current_y).abs() <= ss.eps
+}
+
+/// Steps smooth scroll container by `dt_sec`. Returns `false` once snapped cleanly at rest.
+pub fn ScrollSmoother.step(
+    mut ss: ScrollSmoother
+    dt_sec: f32
+    input_mode: ScrollInputMode
+    mode: MotionMode
+) -> bool {
+    if mode == .Reduced {
+        ss.current_y = ss.target_y
+        ss.velocity_y = 0.0
+        return false
+    }
+    let tau = match input_mode {
+        .Desktop => ss.smooth_sec
+        .Touch => ss.smooth_touch_sec
+    }
+    if tau <= 0.0001 {
+        ss.current_y = ss.target_y
+        ss.velocity_y = 0.0
+        return false
+    }
+    let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+        std.f32.min(dt_sec, bui_tokens.MAX_STEP_DT_SEC)
+    } else {
+        return !ss.is_settled()
+    }
+    let prev = ss.current_y
+    let next = damp_exp(prev, ss.target_y, dt, tau)
+    ss.current_y = next
+    ss.velocity_y = (next - prev) / dt
+    if ss.is_settled() {
+        ss.current_y = ss.target_y
+        ss.velocity_y = 0.0
+        false
+    } else {
+        true
+    }
+}
+
+/// Computes per-element `data-speed` parallax Y displacement centered on the viewport midpoint.
+/// `speed < 1.0` lags slower (background), `speed == 1.0` locks 1:1, `speed > 1.0` moves faster (foreground).
+pub fn smoother_speed_offset(
+    scroll_y: f32
+    elem_center_y: f32
+    viewport_h: f32
+    speed: f32
+    clamp_mode: SpeedClampMode
+    max_shift: f32
+) -> f32 {
+    let sy = finite_or(scroll_y, 0.0)
+    let ec = finite_or(elem_center_y, 0.0)
+    let vh = std.f32.max(finite_or(viewport_h, 0.0), 0.0)
+    let sp = finite_or(speed, 1.0)
+    let raw = (1.0 - sp) * (sy + vh * 0.5 - ec)
+    match clamp_mode {
+        .Unclamped => raw
+        .Clamped => {
+            let cap = finite_or(max_shift, 0.0).abs()
+            std.f32.clamp(raw, -cap, cap)
+        }
+    }
+}
+
+/// Creates a `LagTracker` anchored at `initial_y` with exponential lag constant `lag_sec`.
+pub fn LagTracker.new(initial_y: f32, lag_sec: f32) -> LagTracker {
+    LagTracker {
+        current_y: finite_or(initial_y, 0.0)
+        lag_sec: std.f32.clamp(finite_or(lag_sec, 0.18), 0.0, 4.0)
+        eps: 0.05
+    }
+}
+
+/// Steps trailing element position toward `target_y`. Returns `false` when settled at rest.
+pub fn LagTracker.step(mut lt: LagTracker, target_y: f32, dt_sec: f32, mode: MotionMode) -> bool {
+    let tg = finite_or(target_y, lt.current_y)
+    if mode == .Reduced || lt.lag_sec <= 0.0001 {
+        lt.current_y = tg
+        return false
+    }
+    let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+        std.f32.min(dt_sec, bui_tokens.MAX_STEP_DT_SEC)
+    } else {
+        return (tg - lt.current_y).abs() > lt.eps
+    }
+    lt.current_y = damp_exp(lt.current_y, tg, dt, lt.lag_sec)
+    if (tg - lt.current_y).abs() <= lt.eps {
+        lt.current_y = tg
+        false
+    } else {
+        true
+    }
+}
+
+/// Returns the visual trailing displacement relative to `target_y`.
+pub fn LagTracker.offset(lt: LagTracker, target_y: f32) -> f32 {
+    lt.current_y - finite_or(target_y, lt.current_y)
+}

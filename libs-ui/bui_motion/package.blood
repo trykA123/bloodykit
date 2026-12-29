@@ -1,0 +1,11 @@
+/// bui_motion: pure closed-form springs, damping, FLIP projection, flick/rubber-band physics,
+/// declarative timelines, SDF/noise kernels, toast stack layout, and odometer wheels (`caps: []`).
+Package {
+    name: "bui_motion"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bui_tokens", caps: [] }
+    ]
+}

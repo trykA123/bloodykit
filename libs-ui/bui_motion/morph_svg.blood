@@ -1,0 +1,125 @@
+/// GSAP-style `MorphSVG`: closed-contour uniform resampler and optimal `shape_index` rotation solver (`caps: []`).
+namespace bui_motion
+
+/// Computes closed polygon perimeter summing wrap-around edge lengths.
+pub fn contour_perimeter(pts: [Point2]) -> f32 {
+    let n = pts.len()
+    if n < 2u64 {
+        return 0.0
+    }
+    let total: f32 = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        let d = std.f32.hypot(b.x - a.x, b.y - a.y)
+        if d.is_finite() && d > 0.0 {
+            total += d
+        }
+    }
+    total
+}
+
+/// Resamples a closed contour with arbitrary vertex count to `count` arc-length-uniform vertices.
+pub fn resample_closed_contour(pts: [Point2], count: u32, mut out: Vec<Point2>) {
+    out.clear()
+    let n = pts.len()
+    let target = if count < 3u32 { 3u32 } else if count > 256u32 { 256u32 } else { count }
+    if n == 0u64 {
+        return
+    }
+    if n == 1u64 {
+        for _ in 0..target {
+            out.push(pts[0])
+        }
+        return
+    }
+
+    let cum: Vec<f32> = Vec.with_capacity(n + 1u64)
+    let acc: f32 = 0.0
+    cum.push(0.0)
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        let d = std.f32.hypot(b.x - a.x, b.y - a.y)
+        if d.is_finite() && d > 0.0 {
+            acc += d
+        }
+        cum.push(acc)
+    }
+    if acc <= 0.00001 {
+        for _ in 0..target {
+            out.push(pts[0])
+        }
+        return
+    }
+
+    let edge: u64 = 0u64
+    for k in 0..target {
+        let s = (k.to_f32() / target.to_f32()) * acc
+        while edge + 1u64 < n && cum[edge + 1u64] < s {
+            edge += 1u64
+        }
+        let s0 = cum[edge]
+        let s1 = cum[edge + 1u64]
+        let span = s1 - s0
+        let t = if span > 0.00001 { std.f32.clamp((s - s0) / span, 0.0, 1.0) } else { 0.0 }
+        let a = pts[edge]
+        let b = pts[(edge + 1u64) % n]
+        out.push(Point2 {
+            x: std.f32.lerp(a.x, b.x, t)
+            y: std.f32.lerp(a.y, b.y, t)
+        })
+    }
+}
+
+/// Solves optimal cyclic `shape_index` rotation minimizing squared vertex distance between `a` and rotated `b`.
+pub fn solve_shape_index(a: [Point2], b: [Point2]) -> u32 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    if n <= 1u64 {
+        return 0u32
+    }
+    let best_shift: u64 = 0u64
+    let best_cost: f64 = std.f64.INFINITY
+    for shift in 0..n {
+        let cost: f64 = 0.0
+        for i in 0..n {
+            let pa = a[i]
+            let pb = b[(i + shift) % n]
+            let dx = pa.x.to_f64() - pb.x.to_f64()
+            let dy = pa.y.to_f64() - pb.y.to_f64()
+            let term = dx * dx + dy * dy
+            if term.is_finite() {
+                cost += term
+            }
+        }
+        if cost < best_cost {
+            best_cost = cost
+            best_shift = shift
+        }
+    }
+    best_shift.to_u32()
+}
+
+/// Resamples mismatched closed contours `a` and `b` to `count` points and aligns `out_b` by optimal `shape_index`.
+/// Returns the applied rotation shift index.
+pub fn align_closed_contours(
+    a: [Point2]
+    b: [Point2]
+    count: u32
+    mut out_a: Vec<Point2>
+    mut out_b: Vec<Point2>
+) -> u32 {
+    resample_closed_contour(a, count, mut out_a)
+    let tmp_b: Vec<Point2> = []
+    resample_closed_contour(b, count, mut tmp_b)
+    let shift = solve_shape_index(out_a.view_of(), tmp_b.view_of())
+    out_b.clear()
+    let n = tmp_b.len()
+    if n > 0u64 {
+        let s = shift.to_u64() % n
+        for i in 0..n {
+            out_b.push(tmp_b[(i + s) % n])
+        }
+    }
+    shift
+}

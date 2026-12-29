@@ -1,0 +1,114 @@
+/// GSAP-style `CustomWiggle` and `CustomBounce` with synchronized squash and stretch (`caps: []`).
+namespace bui_motion
+
+/// Envelope shape for `custom_wiggle` oscillations (1 byte).
+@derive(Eq, Show, Copy)
+pub enum WiggleType {
+    Uniform
+    EaseOut
+    EaseInOut
+    Anticipate
+    Random
+}
+
+/// Output sample of `custom_bounce` combining vertical progress `y` with volume-preserving squash/stretch (12 bytes).
+@derive(Eq, Show, Copy)
+pub struct BounceSample {
+    pub y: f32
+    pub scale_x: f32
+    pub scale_y: f32
+}
+
+/// Evaluates GSAP-style `CustomWiggle` at normalized time `t` in `[0.0, 1.0]`.
+/// Returns a signed deflection in `[-1.0, 1.0]` anchored cleanly at `0.0` for `t = 0.0` and `t = 1.0`.
+pub fn custom_wiggle(t: f32, wiggles: u32, kind: WiggleType, seed: u64) -> f32 {
+    if t.is_nan() || t <= 0.0 || t >= 1.0 {
+        return 0.0
+    }
+    let n = if wiggles == 0u32 { 1u32 } else if wiggles > 32u32 { 32u32 } else { wiggles }
+    let phase = std.f32.TAU * n.to_f32() * t
+    match kind {
+        .Uniform => std.f32.sin(phase)
+        .EaseOut => std.f32.sin(phase) * (1.0 - t)
+        .EaseInOut => std.f32.sin(phase) * std.f32.sin(std.f32.PI * t)
+        .Anticipate => {
+            if t < 0.14 {
+                -std.f32.sin((t / 0.14) * std.f32.PI) * 0.65
+            } else {
+                let u = (t - 0.14) / 0.86
+                std.f32.sin(std.f32.TAU * n.to_f32() * u) * (1.0 - u)
+            }
+        }
+        .Random => {
+            let seg = (t * (n.to_f32() * 2.0)).to_u32()
+            let seg_u = (t * (n.to_f32() * 2.0)) - seg.to_f32()
+            let s = Seed.new(seed).derive(seg.to_u64())
+            let amp = 0.35 + 0.65 * s.next_f32_unit()
+            let sign: f32 = if seg % 2u32 == 0u32 { 1.0 } else { -1.0 }
+            sign * amp * std.f32.sin(std.f32.PI * seg_u)
+        }
+    }
+}
+
+/// Evaluates GSAP-style `CustomBounce` at `t` in `[0.0, 1.0]` with synchronized volume-preserving squash & stretch.
+/// `y` moves from `0.0` (top) to `1.0` (ground contact) and settles cleanly at `(1.0, 1.0, 1.0)`.
+pub fn custom_bounce(t: f32, strength: f32, squash: f32) -> BounceSample {
+    let u = std.f32.clamp(finite_or(t, 1.0), 0.0, 1.0)
+    if u >= 1.0 {
+        return BounceSample { y: 1.0, scale_x: 1.0, scale_y: 1.0 }
+    }
+    let st = std.f32.clamp(finite_or(strength, 0.7), 0.1, 0.95)
+    let sq = std.f32.clamp(finite_or(squash, 0.25), 0.0, 0.45)
+
+    // Primary drop + 3 diminishing parabolic rebounds tuned by `strength`.
+    let t0: f32 = 0.40
+    let t1: f32 = 0.72
+    let t2: f32 = 0.90
+    let h1 = 0.36 * st
+    let h2 = 0.14 * st * st
+    let h3 = 0.04 * st * st * st
+
+    let y = if u < t0 {
+        let p = u / t0
+        p * p
+    } else if u < t1 {
+        let p = (u - t0) / (t1 - t0) * 2.0 - 1.0
+        1.0 - h1 * (1.0 - p * p)
+    } else if u < t2 {
+        let p = (u - t1) / (t2 - t1) * 2.0 - 1.0
+        1.0 - h2 * (1.0 - p * p)
+    } else {
+        let p = (u - t2) / (1.0 - t2) * 2.0 - 1.0
+        1.0 - h3 * (1.0 - p * p)
+    }
+
+    // Squash spikes at ground impact times (t0, t1, t2) with diminishing energy.
+    let impact_impulse = if (u - t0).abs() < 0.075 {
+        let k = 1.0 - (u - t0).abs() / 0.075
+        k * k
+    } else if (u - t1).abs() < 0.055 {
+        let k = 1.0 - (u - t1).abs() / 0.055
+        0.55 * k * k
+    } else if (u - t2).abs() < 0.04 {
+        let k = 1.0 - (u - t2).abs() / 0.04
+        0.25 * k * k
+    } else {
+        0.0
+    }
+
+    // Smooth vertical stretch during free-fall before impact squash begins (C0 continuous at 0 and t0 - 0.075).
+    let fall_end = t0 - 0.075
+    let stretch = if u > 0.0 && u < fall_end {
+        0.08 * sq * std.f32.sin(std.f32.PI * (u / fall_end))
+    } else {
+        0.0
+    }
+
+    let sy = std.f32.clamp(1.0 - sq * impact_impulse + stretch, 0.55, 1.35)
+    let sx = 1.0 / sy
+    BounceSample {
+        y: std.f32.clamp(y, 0.0, 1.0)
+        scale_x: sx
+        scale_y: sy
+    }
+}

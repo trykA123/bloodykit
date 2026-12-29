@@ -1,0 +1,93 @@
+/// Sonner-style stacked toast layout with height compression, hover expand, and Vaul scale-behind (`caps: []`).
+namespace bui_motion
+
+/// Default vertical gap / peek offset between stacked toasts in logical pixels.
+pub const TOAST_GAP_PX: f32 = 14.0
+
+/// Per-depth scale decrement in collapsed Sonner stack (`scale = 1 - i * 0.05`).
+pub const TOAST_SCALE_STEP: f32 = 0.05
+
+/// Maximum number of visible cards while the toast stack is collapsed.
+pub const TOAST_MAX_VISIBLE: u32 = 3u32
+
+/// Anchor edge determining the expansion direction of a stacked toast deck (1 byte).
+@derive(Eq, Show, Copy)
+pub enum StackAnchor {
+    Bottom
+    Top
+}
+
+/// Computed target geometry for a single toast slot in the stack (20 bytes).
+@derive(Eq, Show, Copy)
+pub struct ToastPose {
+    pub y_offset: f32
+    pub scale: f32
+    pub height: f32
+    pub alpha: f32
+    pub visible: bool
+}
+
+/// Computes the target `ToastPose` for slot `index` (`0` = newest front toast).
+/// With `anchor: .Bottom`, offsets grow upward (negative Y); with `.Top`, downward (positive Y).
+pub fn toast_pose(
+    index: u32
+    front_height: f32
+    heights: [f32]
+    expanded: bool
+    anchor: StackAnchor
+) -> ToastPose {
+    let sign: f32 = match anchor {
+        .Top => 1.0
+        .Bottom => -1.0
+    }
+    let front_h = std.f32.max(finite_or(front_height, 64.0), 0.0)
+    if !expanded {
+        let scale = std.f32.max(0.0, 1.0 - index.to_f32() * TOAST_SCALE_STEP)
+        let y_offset = sign * index.to_f32() * TOAST_GAP_PX
+        let visible = index < TOAST_MAX_VISIBLE
+        ToastPose {
+            y_offset
+            scale
+            height: front_h
+            alpha: if visible { 1.0 } else { 0.0 }
+            visible
+        }
+    } else {
+        let accum: f32 = 0.0
+        let i_u64 = index.to_u64()
+        let limit = if i_u64 < heights.len() { i_u64 } else { heights.len() }
+        for j in 0..limit {
+            accum += std.f32.max(finite_or(heights[j], front_h), 0.0) + TOAST_GAP_PX
+        }
+        let own_h = if i_u64 < heights.len() {
+            std.f32.max(finite_or(heights[i_u64], front_h), 0.0)
+        } else {
+            front_h
+        }
+        ToastPose {
+            y_offset: sign * accum
+            scale: 1.0
+            height: own_h
+            alpha: 1.0
+            visible: true
+        }
+    }
+}
+
+/// Computes target poses for every toast in `heights`, writing into reusable buffer `out`.
+pub fn toast_stack_layout(heights: [f32], expanded: bool, anchor: StackAnchor, mut out: Vec<ToastPose>) {
+    out.clear()
+    if heights.len() == 0u64 {
+        return
+    }
+    let front_h = heights[0]
+    for i in 0..heights.len() {
+        out.push(toast_pose(i.to_u32(), front_h, heights, expanded, anchor))
+    }
+}
+
+/// Computes Vaul-style background sheet recession `(scale, corner_radius_px)` for drawer progress `p` in `[0, 1]`.
+pub fn sheet_scale_behind(progress: f32) -> (f32, f32) {
+    let p = std.f32.clamp(finite_or(progress, 0.0), 0.0, 1.0)
+    (std.f32.lerp(1.0, 0.96, p), std.f32.lerp(0.0, 12.0, p))
+}

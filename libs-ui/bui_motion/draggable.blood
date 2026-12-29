@@ -1,0 +1,158 @@
+/// GSAP-style `Draggable` + `Inertia` 2D throw with elastic bounds, `Observer` delta normalizer, and `QuickTo` (`caps: []`).
+namespace bui_motion
+
+/// Boundary collision behavior for 2D inertia throws (1 byte).
+@derive(Eq, Show, Copy)
+pub enum BoundsMode {
+    Clamp
+    Elastic
+}
+
+/// Axis-aligned 2D constraint rectangle (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct Bounds2D {
+    pub min_x: f32
+    pub min_y: f32
+    pub max_x: f32
+    pub max_y: f32
+}
+
+/// 2D inertial throw state with friction and elastic restitution (24 bytes).
+@derive(Eq, Show, Copy)
+pub struct ThrowState {
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+    pub friction: f32
+    pub bounce: f32
+}
+
+/// Input device source for unified `Observer` normalization (1 byte).
+@derive(Eq, Show, Copy)
+pub enum InputSource {
+    Pointer
+    Touch
+    Wheel
+}
+
+/// Normalized input event across pointer, touch, and wheel devices (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct ObserverEvent {
+    pub source: InputSource
+    pub dx: f32
+    pub dy: f32
+    pub scale: f32
+}
+
+/// Zero-allocation 2D pointer follower reusing `Spring2D` (mirrors GSAP `quickTo`).
+@derive(Eq, Show)
+pub struct QuickTo {
+    pub spring: Spring2D
+}
+
+/// Advances a 2D inertia throw by `dt_sec`, applying exact exponential drag integration and bounds collision.
+/// Returns `true` while still moving and `false` once velocity drops below rest epsilon.
+pub fn throw_step(mut st: ThrowState, bounds: Bounds2D, dt_sec: f32, mode: BoundsMode) -> bool {
+    st.x = finite_or(st.x, 0.0)
+    st.y = finite_or(st.y, 0.0)
+    st.vx = finite_or(st.vx, 0.0)
+    st.vy = finite_or(st.vy, 0.0)
+    let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+        std.f32.min(dt_sec, bui_tokens.MAX_STEP_DT_SEC)
+    } else {
+        return st.vx.abs() > 1.0 || st.vy.abs() > 1.0
+    }
+    let fric = std.f32.clamp(finite_or(st.friction, 4.0), 0.1, 20.0)
+    let rest = std.f32.clamp(finite_or(st.bounce, 0.55), 0.0, 0.95)
+    let u = fric * dt
+    let decay = std.f32.exp(-u)
+    // Exact exponential drag displacement integral: v0 * (1 - exp(-fric * dt)) / fric.
+    let disp = if u < 0.05 {
+        dt * (1.0 - u * (0.5 - u * ((1.0 / 6.0) - u * (1.0 / 24.0))))
+    } else {
+        (1.0 - decay) / fric
+    }
+
+    st.x += st.vx * disp
+    st.y += st.vy * disp
+    st.vx *= decay
+    st.vy *= decay
+
+    let lo_x = finite_or(bounds.min_x, 0.0)
+    let hi_x = std.f32.max(finite_or(bounds.max_x, lo_x), lo_x)
+    let lo_y = finite_or(bounds.min_y, 0.0)
+    let hi_y = std.f32.max(finite_or(bounds.max_y, lo_y), lo_y)
+
+    if hi_x - lo_x <= 0.00001 {
+        st.x = lo_x
+        st.vx = 0.0
+    } else if st.x < lo_x {
+        st.x = lo_x
+        st.vx = match mode {
+            .Elastic => st.vx.abs() * rest
+            .Clamp => 0.0
+        }
+    } else if st.x > hi_x {
+        st.x = hi_x
+        st.vx = match mode {
+            .Elastic => -st.vx.abs() * rest
+            .Clamp => 0.0
+        }
+    }
+    if hi_y - lo_y <= 0.00001 {
+        st.y = lo_y
+        st.vy = 0.0
+    } else if st.y < lo_y {
+        st.y = lo_y
+        st.vy = match mode {
+            .Elastic => st.vy.abs() * rest
+            .Clamp => 0.0
+        }
+    } else if st.y > hi_y {
+        st.y = hi_y
+        st.vy = match mode {
+            .Elastic => -st.vy.abs() * rest
+            .Clamp => 0.0
+        }
+    }
+
+    if st.vx.abs() <= 1.0 && st.vy.abs() <= 1.0 {
+        st.vx = 0.0
+        st.vy = 0.0
+        false
+    } else {
+        true
+    }
+}
+
+/// Normalizes pointer, touch, and wheel deltas into consistent logical-pixel motion `(dx, dy)`.
+pub fn normalize_observer(ev: ObserverEvent) -> (f32, f32) {
+    let sc = if ev.scale.is_finite() && ev.scale > 0.0 { ev.scale } else { 1.0 }
+    let gain: f32 = match ev.source {
+        .Pointer => 1.0
+        .Touch => 1.0
+        .Wheel => -0.6
+    }
+    (finite_or(ev.dx, 0.0) * sc * gain, finite_or(ev.dy, 0.0) * sc * gain)
+}
+
+/// Creates a resting `QuickTo` pointer follower at `(x, y)`.
+pub fn QuickTo.at(x: f32, y: f32, spec: bui_tokens.SpringSpec, now_ns: u64) -> QuickTo {
+    QuickTo { spring: Spring2D.at(x, y, spec, now_ns) }
+}
+
+/// Redirects follower immediately to `(tx, ty)` preserving exact 2D velocity.
+pub fn QuickTo.to(mut q: QuickTo, tx: f32, ty: f32, now_ns: u64, reduced: bool) {
+    q.spring.retarget(tx, ty, now_ns, reduced)
+}
+
+/// Evaluates current `(x, y)` follower coordinates at `now_ns`.
+pub fn QuickTo.eval(q: QuickTo, now_ns: u64) -> (f32, f32) {
+    q.spring.eval(now_ns)
+}
+
+/// Freezes follower when settled and returns true while still moving.
+pub fn QuickTo.settle_if_done(mut q: QuickTo, now_ns: u64) -> bool {
+    q.spring.settle_if_done(now_ns)
+}

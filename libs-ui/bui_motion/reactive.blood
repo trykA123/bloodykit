@@ -1,0 +1,122 @@
+/// Motion-style `useTransform` piecewise range mapping and `useVelocity` smoothed estimator (`caps: []`).
+namespace bui_motion
+
+/// Behavior when `val` lies outside the input domain (1 byte).
+@derive(Eq, Show, Copy)
+pub enum ExtrapolateMode {
+    Clamp
+    Extend
+}
+
+/// Exponentially smoothed 1D velocity estimator (20 bytes).
+@derive(Eq, Show, Copy)
+pub struct VelocityTracker {
+    pub last_pos: f32
+    pub vel: f32
+    pub smoothed_vel: f32
+    pub tau_sec: f32
+    pub initialized: bool
+}
+
+/// Maps `val` linearly from `[in_min, in_max]` onto `[out_min, out_max]` with `Clamp` or `Extend`.
+pub fn transform_range(
+    val: f32
+    in_min: f32
+    in_max: f32
+    out_min: f32
+    out_max: f32
+    mode: ExtrapolateMode
+) -> f32 {
+    let v = finite_or(val, in_min)
+    let span = in_max - in_min
+    if !span.is_finite() || span.abs() <= 0.00001 {
+        return finite_or(out_min, 0.0)
+    }
+    let raw_t = (v - in_min) / span
+    let t = match mode {
+        .Clamp => std.f32.clamp(raw_t, 0.0, 1.0)
+        .Extend => raw_t
+    }
+    std.f32.lerp(finite_or(out_min, 0.0), finite_or(out_max, 0.0), t)
+}
+
+/// Piecewise linear mapping across sorted `inputs` and matching `outputs` slices.
+pub fn transform_piecewise(
+    val: f32
+    inputs: [f32]
+    outputs: [f32]
+    mode: ExtrapolateMode
+) -> f32 {
+    let n = if inputs.len() < outputs.len() { inputs.len() } else { outputs.len() }
+    if n == 0u64 {
+        return 0.0
+    }
+    if n == 1u64 {
+        return outputs[0]
+    }
+    let v = finite_or(val, inputs[0])
+    if v <= inputs[0] {
+        return match mode {
+            .Clamp => outputs[0]
+            .Extend => transform_range(v, inputs[0], inputs[1], outputs[0], outputs[1], .Extend)
+        }
+    }
+    let last = n - 1u64
+    if v >= inputs[last] {
+        return match mode {
+            .Clamp => outputs[last]
+            .Extend => transform_range(v, inputs[last - 1u64], inputs[last], outputs[last - 1u64], outputs[last], .Extend)
+        }
+    }
+    for i in 1..n {
+        if v <= inputs[i] {
+            return transform_range(v, inputs[i - 1u64], inputs[i], outputs[i - 1u64], outputs[i], .Clamp)
+        }
+    }
+    outputs[last]
+}
+
+/// Creates a resting `VelocityTracker` with exponential smoothing constant `tau_sec`.
+pub fn VelocityTracker.new(tau_sec: f32) -> VelocityTracker {
+    VelocityTracker {
+        last_pos: 0.0
+        vel: 0.0
+        smoothed_vel: 0.0
+        tau_sec: std.f32.clamp(finite_or(tau_sec, 0.06), 0.001, 1.0)
+        initialized: false
+    }
+}
+
+/// Records a new sample `pos` after `dt_sec` and returns the smoothed velocity in `units/s`.
+pub fn VelocityTracker.sample(mut vt: VelocityTracker, pos: f32, dt_sec: f32) -> f32 {
+    let p = finite_or(pos, vt.last_pos)
+    if !vt.initialized {
+        vt.last_pos = p
+        vt.vel = 0.0
+        vt.smoothed_vel = 0.0
+        vt.initialized = true
+        return 0.0
+    }
+    let inst = if dt_sec.is_finite() && dt_sec > 0.0005 {
+        finite_or((p - vt.last_pos) / dt_sec, 0.0)
+    } else {
+        vt.vel
+    }
+    vt.last_pos = p
+    vt.vel = inst
+    vt.smoothed_vel = damp_exp(vt.smoothed_vel, inst, dt_sec, vt.tau_sec)
+    vt.smoothed_vel
+}
+
+/// Computes velocity-driven skew angle in degrees, clamped to `[-max_deg, max_deg]`.
+pub fn velocity_skew_deg(smoothed_vel: f32, sensitivity: f32, max_deg: f32) -> f32 {
+    let cap = std.f32.max(finite_or(max_deg, 12.0), 0.0)
+    std.f32.clamp(finite_or(smoothed_vel, 0.0) * finite_or(sensitivity, 0.01), -cap, cap)
+}
+
+/// Computes velocity-driven stretch scale (`>= 1.0`), clamped to `[1.0, 1.0 + max_delta]`.
+pub fn velocity_scale(smoothed_vel: f32, sensitivity: f32, max_delta: f32) -> f32 {
+    let cap = std.f32.max(finite_or(max_delta, 0.12), 0.0)
+    let boost = std.f32.clamp(finite_or(smoothed_vel, 0.0).abs() * finite_or(sensitivity, 0.0001), 0.0, cap)
+    1.0 + boost
+}

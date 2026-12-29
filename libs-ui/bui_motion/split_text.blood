@@ -1,0 +1,157 @@
+/// GSAP-style `SplitText` tokenizer into lines, words, or chars with staggered line-mask reveal poses (`caps: []`).
+namespace bui_motion
+
+/// Tokenization granularity for `split_text_tokens` (1 byte).
+@derive(Eq, Show, Copy)
+pub enum SplitKind {
+    Lines
+    Words
+    Chars
+}
+
+/// Single emitted token with line, word, and character indices (non-`Copy` due to owned `str`).
+@derive(Eq, Show)
+pub struct SplitToken {
+    pub text: str
+    pub line_idx: u32
+    pub word_idx: u32
+    pub char_idx: u32
+}
+
+/// Staggered line-mask reveal pose (12 bytes).
+@derive(Eq, Show, Copy)
+pub struct SplitMaskPose {
+    pub y_offset_pct: f32
+    pub opacity: f32
+    pub clip_bottom_pct: f32
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn push_line_words(input: str, max_cols: u32, kind: SplitKind, mut out: Vec<SplitToken>) {
+    let n = input.len()
+    let cap = if max_cols == 0u32 { 80u64 } else { max_cols.to_u64() }
+    let line_idx: u32 = 0u32
+    let word_idx: u32 = 0u32
+    let char_idx: u32 = 0u32
+    let col: u64 = 0u64
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < n {
+        let b = input.byte(i)
+        if b == 10u8 {
+            match kind {
+                .Lines => {
+                    let seg = input[line_start..i].clone()
+                    if seg.len() > 0u64 {
+                        out.push(SplitToken { text: seg, line_idx, word_idx, char_idx })
+                    }
+                    line_start = i + 1u64
+                }
+                _ => {}
+            }
+            line_idx += 1u32
+            col = 0u64
+            i += 1u64
+            continue
+        }
+        if is_ws_byte(b) {
+            i += 1u64
+            col += 1u64
+            continue
+        }
+        let ws = i
+        while i < n && !is_ws_byte(input.byte(i)) {
+            i += 1u64
+        }
+        let wlen = i - ws
+        if col > 0u64 && col + wlen > cap {
+            match kind {
+                .Lines => {
+                    let prev_end = ws
+                    let seg = input[line_start..prev_end].clone().trim()
+                    if seg.len() > 0u64 {
+                        out.push(SplitToken { text: seg, line_idx, word_idx, char_idx })
+                    }
+                    line_start = ws
+                }
+                _ => {}
+            }
+            line_idx += 1u32
+            col = 0u64
+        }
+        match kind {
+            .Words => {
+                out.push(SplitToken { text: input[ws..i].clone(), line_idx, word_idx, char_idx })
+                char_idx += wlen.to_u32()
+            }
+            .Chars => {
+                let p = ws
+                while p < i {
+                    let dec = std.text.decode_char(input, p)
+                    let next_p = p + dec.len
+                    out.push(SplitToken { text: input[p..next_p].clone(), line_idx, word_idx, char_idx })
+                    char_idx += 1u32
+                    p = next_p
+                }
+            }
+            .Lines => {
+                char_idx += wlen.to_u32()
+            }
+        }
+        word_idx += 1u32
+        col += wlen
+    }
+    match kind {
+        .Lines => {
+            if line_start < n {
+                let seg = input[line_start..n].clone().trim()
+                if seg.len() > 0u64 {
+                    out.push(SplitToken { text: seg, line_idx, word_idx, char_idx })
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Splits `input` into `Lines`, `Words`, or `Chars` wrapped at `max_cols` bytes per line.
+pub fn split_text_tokens(input: str, kind: SplitKind, max_cols: u32) -> Vec<SplitToken> {
+    let out: Vec<SplitToken> = []
+    if input.len() == 0u64 {
+        return out
+    }
+    push_line_words(input, max_cols, kind, mut out)
+    out
+}
+
+/// Computes staggered masked-reveal pose for token `index` at `elapsed_ms`.
+pub fn split_mask_pose(
+    index: u32
+    stagger_ms: f32
+    item_ms: f32
+    elapsed_ms: f32
+    reduced: bool
+) -> SplitMaskPose {
+    if reduced {
+        return SplitMaskPose { y_offset_pct: 0.0, opacity: 1.0, clip_bottom_pct: 0.0 }
+    }
+    let st = std.f32.max(finite_or(stagger_ms, 45.0), 0.0)
+    let dur = std.f32.max(finite_or(item_ms, 280.0), 1.0)
+    let el = finite_or(elapsed_ms, 0.0) - index.to_f32() * st
+    if el <= 0.0 {
+        return SplitMaskPose { y_offset_pct: 100.0, opacity: 0.0, clip_bottom_pct: 100.0 }
+    }
+    if el >= dur {
+        return SplitMaskPose { y_offset_pct: 0.0, opacity: 1.0, clip_bottom_pct: 0.0 }
+    }
+    let u = bui_tokens.ease_out_strong(el / dur)
+    SplitMaskPose {
+        y_offset_pct: (1.0 - u) * 100.0
+        opacity: u
+        clip_bottom_pct: (1.0 - u) * 100.0
+    }
+}
