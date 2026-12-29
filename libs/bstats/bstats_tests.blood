@@ -1,4 +1,4 @@
-/// Golden numerical parity tests for `libs/bstats` (`beta.blood`, `bootstrap.blood`).
+/// Golden numerical parity tests for `libs/bstats` against Rust `rsi-core` (`stats_beta.rs`, `bootstrap.rs`).
 namespace bstats
 
 priv fn naive_exact_sign_flip(task_deltas: [f64]) -> f64 {

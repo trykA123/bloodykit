@@ -1,4 +1,4 @@
-/// Deterministic SplitMix64 and Xoshiro256** PRNGs with reference bit-for-bit vectors.
+/// Deterministic SplitMix64 and Xoshiro256** PRNGs matching Rust `rsi-core` bit-for-bit.
 namespace bcrypto
 
 priv const SPLITMIX_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15u64
@@ -61,7 +61,7 @@ pub fn Xoshiro256StarStar.next_u64(mut rng: Xoshiro256StarStar) -> u64 {
 }
 
 /// Returns an unbiased uniform integer in `0..bound` via Lemire/rejection sampling
-/// (`threshold = (-bound) mod bound`) for deterministic unbiased range reduction.
+/// (`threshold = (-bound) mod bound`), matching Rust `rsi-core` bit-for-bit.
 pub fn Xoshiro256StarStar.next_u64_below(mut rng: Xoshiro256StarStar, bound: u64) -> u64 {
     if bound <= 1u64 {
         return 0u64

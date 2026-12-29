@@ -6,7 +6,7 @@ priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
     diff <= eps
 }
 
-test "UI spring presets and default overshoot cap match specification" {
+test "lucire house spring presets and default overshoot cap match specification" {
     assert PRESET_LEADING.k == 620.0 && PRESET_LEADING.c == 40.0
     assert PRESET_TRAILING.k == 300.0 && PRESET_TRAILING.c == 29.0
     assert PRESET_POURED.k == 320.0 && PRESET_POURED.c == 26.0

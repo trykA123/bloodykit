@@ -1,5 +1,5 @@
 /// Deterministic task-cluster paired bootstrap, exact Gray-code/MC sign-flip permutation test,
-/// and Holm-Bonferroni step-down FWER control with deterministic bit-for-bit reproducibility.
+/// and Holm-Bonferroni step-down FWER control matching Rust `rsi-core` bit-for-bit.
 namespace bstats
 
 /// Upper bound on bootstrap or Monte Carlo resample counts to bound CPU and memory.
@@ -8,7 +8,7 @@ pub const MAX_BOOTSTRAP_RESAMPLES: u64 = 200_000u64
 /// Maximum task cluster count for exact `2^N` Gray-code sign-flip enumeration.
 pub const SIGN_FLIP_EXACT_LIMIT: u64 = 20u64
 
-/// Tie-tolerance epsilon used for sign-flip threshold comparison.
+/// Tie-tolerance epsilon matching Rust `rsi-core` sign-flip threshold comparison.
 pub const SIGN_FLIP_EPS: f64 = 1e-15
 
 /// Clopper-Pearson confidence level used for conservative Monte Carlo sign-flip bounds.
@@ -91,7 +91,7 @@ priv fn scale_slice_vec(xs: [f64], scale: f64) -> Vec<f64> {
 }
 
 /// Computes a deterministic task-cluster paired bootstrap lower `(1 - alpha)` confidence bound
-/// using `bcrypto.Xoshiro256StarStar` with deterministic draw order.
+/// using `bcrypto.Xoshiro256StarStar` with identical draw order to Rust `rsi-core`.
 pub fn task_cluster_paired_bootstrap(
     task_deltas: [f64],
     resamples: u64,

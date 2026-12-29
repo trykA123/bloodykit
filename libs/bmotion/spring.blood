@@ -1,4 +1,4 @@
-/// Pure Blood fixed-substep spring integrators, liquid spring, UI presets, and reduced-motion snap (`caps: []`).
+/// Pure Blood fixed-substep spring integrators, Lucire liquid spring, presets, and reduced-motion snap (`caps: []`).
 namespace bmotion
 
 /// Fixed semi-implicit Euler substep duration in seconds (4 ms).
@@ -16,7 +16,7 @@ pub const SPRING_VEL_EPSILON: f64 = 1.2
 /// Default finite arrival gleam duration in seconds (800 ms).
 pub const SPRING_GLEAM_DURATION_SECS: f64 = 0.800
 
-/// Default directional overshoot cap in permille for liquid springs (30 = 3%).
+/// Default directional overshoot cap in permille for Lucire liquid springs (30 = 3%).
 pub const LIQUID_DEFAULT_OVERSHOOT_PERMILLE: u64 = 30
 
 /// Stiffness and damping pair defining a spring preset.
@@ -26,10 +26,10 @@ pub struct SpringPreset {
     pub c: f64
 }
 
-/// Leading edge spring preset (k=620, c=40): snappy leading edge in UI stretched pills.
+/// Leading edge spring preset (k=620, c=40): snappy leading edge in Lucire stretched pills.
 pub const PRESET_LEADING: SpringPreset = SpringPreset { k: 620.0, c: 40.0 }
 
-/// Trailing edge spring preset (k=300, c=29): follow-through trailing edge in UI stretched pills.
+/// Trailing edge spring preset (k=300, c=29): follow-through trailing edge in Lucire stretched pills.
 pub const PRESET_TRAILING: SpringPreset = SpringPreset { k: 300.0, c: 29.0 }
 
 /// Poured surface spring preset (k=320, c=26): primary liquid settle with capped micro-overshoot.
@@ -62,7 +62,7 @@ pub struct BoundsResult {
     pub b: f64
 }
 
-/// Stateless input parameters for one step of the liquid spring integrator.
+/// Stateless input parameters for one step of the Lucire liquid spring integrator.
 @derive(Copy)
 pub struct LiquidSpringInput {
     pub pos: f64
@@ -75,7 +75,7 @@ pub struct LiquidSpringInput {
     pub max_overshoot_permille: u64
 }
 
-/// Output of one step of the liquid spring integrator.
+/// Output of one step of the Lucire liquid spring integrator.
 @derive(Copy)
 pub struct LiquidSpringResult {
     pub pos: f64
@@ -250,7 +250,7 @@ pub fn smoothstep(p: f64) -> f64 {
     c * c * (3.0 - 2.0 * c)
 }
 
-/// Liquid spring integrator with 4ms semi-implicit Euler substeps,
+/// Lucire liquid spring integrator with 4ms semi-implicit Euler substeps,
 /// directional overshoot clamping (`max_overshoot_permille`, 30 = 3%), and
 /// exact zero-frame rest settling.
 pub fn liquid_spring_step(inp: LiquidSpringInput) -> LiquidSpringResult {

@@ -131,7 +131,7 @@ test "ct_eq handles equal, single-bit-diff, empty, and length-mismatched slices"
     assert !ct_eq(t1, t3)
 }
 
-test "SplitMix64 and Xoshiro256StarStar match reference golden sequences bit-for-bit" {
+test "SplitMix64 and Xoshiro256StarStar match Rust rsi-core golden sequences bit-for-bit" {
     let sm0 = SplitMix64.new(0u64)
     assert sm0.next_u64() == 0xe220a8397b1dcdafu64
     assert sm0.next_u64() == 0x6e789e6aa1b965f4u64

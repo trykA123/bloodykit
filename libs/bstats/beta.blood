@@ -1,5 +1,5 @@
 /// Pure Blood 9-term Lanczos `ln_gamma`, modified Lentz regularized incomplete beta `I_x(a, b)`,
-/// and conservative one-sided Clopper-Pearson upper confidence bound.
+/// and conservative one-sided Clopper-Pearson upper confidence bound matching Rust `rsi-core`.
 namespace bstats
 
 priv const LANCZOS_G: f64 = 7.0

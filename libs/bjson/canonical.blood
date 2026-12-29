@@ -1,5 +1,5 @@
 /// Canonical sorted-key ASCII-safe RFC 8259 JSON emitter matching Python `json.dumps`
-/// (`sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False`).
+/// (`sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False`) and Rust `rsi-core`.
 namespace bjson
 
 priv fn push_u16_hex_escape(mut out: std.bytes.Bytes, unit: u32) {
@@ -10,7 +10,7 @@ priv fn push_u16_hex_escape(mut out: std.bytes.Bytes, unit: u32) {
     out.push_byte(std.enc.hex_digit_lower((unit & 0x0fu32).to_u64()))
 }
 
-/// Appends `s` as an `ensure_ascii=True` quoted JSON string matching Python `json.dumps`
+/// Appends `s` as an `ensure_ascii=True` quoted JSON string matching Rust `rsi-core/src/json_emit.rs`
 /// (escaping controls, DEL `0x7f`, BMP non-ASCII as `\uxxxx`, and astral scalars as UTF-16 surrogate pairs).
 pub fn push_canonical_str(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
@@ -53,7 +53,7 @@ pub fn escape_canonical_str(s: str) -> str {
     out.into_str_lossy()
 }
 
-/// Appends a finite `f64` formatted identically to Python `json.dumps`
+/// Appends a finite `f64` formatted identically to Python `json.dumps` / Rust `rsi-core/src/json_emit.rs`
 /// (preserving `-0.0` vs `0.0`, shortest round-trip decimal with ties to even, plain for `-4 <= exp < 16`,
 /// and `e+dd`/`e-dd` zero-padded two-digit exponent otherwise). Rejects NaN and infinities.
 pub fn push_canonical_f64(mut out: std.bytes.Bytes, v: f64) fails { StrictJsonError } {

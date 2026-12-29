@@ -133,7 +133,7 @@ test "parse_strict_raw preserves exact numeric lexemes verbatim for canonical re
     assert emit_canonical(raw_val)? == "{\"a\":100000000000000000000e-20,\"b\":1e-400,\"c\":-0.0}"
 }
 
-test "format_canonical_f64 matches Python json.dumps on all 25 interop floats" {
+test "format_canonical_f64 matches Python json.dumps and Rust rsi-core on all 25 interop floats" {
     assert format_canonical_f64(0.0)? == "0.0"
     assert format_canonical_f64(-0.0)? == "-0.0"
     assert format_canonical_f64(1.0)? == "1.0"
@@ -195,7 +195,7 @@ test "parse_strict handles i64 extremes, sibling keys, non-RFC whitespace, and f
     assert (try parse_strict("{\"a\":{\"x\":1},\"b\":{\"x\":2}}", lim)).is_ok()
     assert (try parse_strict("{\"a\":{\"x\":1,\"x\":2}}", lim)) == .Err(StrictJsonError.DuplicateKey { key: "x" })
 
-    // Exact 498-byte canonical JSON parity fixture against Python json.dumps
+    // Exact 498-byte canonical JSON parity fixture against Python json.dumps / Rust rsi-core
     let ctrl_buf = std.bytes.Bytes.new()
     for cp in 0..0x20u32 {
         let _ = ctrl_buf.push_scalar(cp)
