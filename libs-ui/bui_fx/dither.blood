@@ -1,0 +1,277 @@
+/// Ordered Bayer dithering (2x2, 4x4, 8x8), halftone dot screen, 4x4 Bayer wave transition,
+/// Unicode Braille 2x4 bitmask encoding (`0x2800..0x28FF`), and ASCII luminance ramps.
+namespace bui_fx
+
+/// Default minimalist ASCII luminance ramp (dark to bright, 10 glyphs).
+pub const ASCII_RAMP_MINIMAL: str = " .:-=+*#%@"
+/// Block-density luminance ramp (dark to bright, 5 glyphs).
+pub const ASCII_RAMP_BLOCKS: str = " ░▒▓█"
+
+/// Output sample of a directional 4x4 Bayer wave card transition (12 bytes).
+@derive(Eq, Show, Copy)
+pub struct BayerWaveSample {
+    pub alpha: f32
+    pub fringe: f32
+    pub visible: bool
+}
+
+/// Evaluates the integer 2x2 Bayer matrix entry in `[0, 3]`.
+pub fn bayer2(x: u32, y: u32) -> u8 {
+    let xi = x & 1u32
+    let yi = y & 1u32
+    let v = match (yi << 1u32) | xi {
+        0u32 => 0u32
+        1u32 => 2u32
+        2u32 => 3u32
+        _ => 1u32
+    }
+    v.to_u8()
+}
+
+/// Evaluates the normalized 2x2 Bayer threshold in `(0.0, 1.0)`.
+pub fn bayer2_threshold(x: u32, y: u32) -> f32 {
+    (bayer2(x, y).to_f32() + 0.5) / 4.0
+}
+
+/// Evaluates the integer 4x4 Bayer matrix entry in `[0, 15]` recursively from 2x2.
+pub fn bayer4(x: u32, y: u32) -> u8 {
+    let hi = bayer2(x >> 1u32, y >> 1u32).to_u32()
+    let lo = bayer2(x, y).to_u32()
+    (4u32 * lo + hi).to_u8()
+}
+
+/// Evaluates the normalized 4x4 Bayer threshold in `(0.0, 1.0)`.
+pub fn bayer4_threshold(x: u32, y: u32) -> f32 {
+    (bayer4(x, y).to_f32() + 0.5) / 16.0
+}
+
+/// Evaluates the integer 8x8 Bayer matrix entry in `[0, 63]` recursively from 4x4.
+pub fn bayer8(x: u32, y: u32) -> u8 {
+    let hi = bayer4(x >> 1u32, y >> 1u32).to_u32()
+    let lo = bayer2(x, y).to_u32()
+    (16u32 * lo + hi).to_u8()
+}
+
+/// Evaluates the normalized 8x8 Bayer threshold in `(0.0, 1.0)`.
+pub fn bayer8_threshold(x: u32, y: u32) -> f32 {
+    (bayer8(x, y).to_f32() + 0.5) / 64.0
+}
+
+/// Returns the normalized Bayer threshold for `matrix_size` (`2`, `4`, or `8`; defaults to `4`).
+pub fn bayer_threshold(x: u32, y: u32, matrix_size: u32) -> f32 {
+    match matrix_size {
+        2u32 => bayer2_threshold(x, y)
+        8u32 => bayer8_threshold(x, y)
+        _ => bayer4_threshold(x, y)
+    }
+}
+
+/// Applies 1-bit ordered Bayer dithering to normalized luminance `lum`.
+pub fn bayer_dither_bit(lum: f32, x: u32, y: u32, matrix_size: u32) -> bool {
+    clamp01(lum) >= bayer_threshold(x, y, matrix_size)
+}
+
+/// Quantizes `lum` into `levels` discrete steps (`>= 2`) using ordered Bayer dithering.
+pub fn bayer_quantize(lum: f32, x: u32, y: u32, levels: u32, matrix_size: u32) -> f32 {
+    let n = if levels < 2u32 { 2u32 } else { levels }
+    let span = (n - 1u32).to_f32()
+    let scaled = clamp01(lum) * span
+    let base = std.f32.floor(scaled)
+    let frac = scaled - base
+    let bumped = if frac >= bayer_threshold(x, y, matrix_size) { base + 1.0 } else { base }
+    clamp01(bumped / span)
+}
+
+/// Evaluates a rotated halftone dot screen coverage `[0.0, 1.0]` for luminance `lum`.
+/// Uses Euclidean fractional part `x - floor(x)` so rotated negative coordinates tile seamlessly.
+pub fn halftone_dot(u: f32, v: f32, lum: f32, freq: f32, angle_rad: f32) -> f32 {
+    let fu = finite_or_fx(u, 0.0)
+    let fv = finite_or_fx(v, 0.0)
+    let raw_f = finite_or_fx(freq, 1.0)
+    let f = if raw_f <= 0.001 { 1.0 } else { raw_f }
+    let (sa, ca) = std.f32.sin_cos(finite_or_fx(angle_rad, 0.0))
+    let ru = (fu * ca - fv * sa) * f
+    let rv = (fu * sa + fv * ca) * f
+    let cu = (ru - std.f32.floor(ru)) - 0.5
+    let cv = (rv - std.f32.floor(rv)) - 0.5
+    let dist = std.f32.sqrt(cu * cu + cv * cv)
+    let l = clamp01(lum)
+    if l <= 0.0001 {
+        return 0.0
+    }
+    let radius = 0.52 * std.f32.sqrt(l)
+    1.0 - smooth01(radius - 0.08, radius + 0.08, dist)
+}
+
+/// Evaluates a directional 4x4 Bayer wave transition with narrow active-band RGB fringe weight.
+pub fn bayer_wave_transition(u: f32, v: f32, progress: f32, dir_x: f32, dir_y: f32, grid_w: u32, grid_h: u32) -> BayerWaveSample {
+    let p = clamp01(progress)
+    if p <= 0.0 {
+        return BayerWaveSample { alpha: 0.0, fringe: 0.0, visible: false }
+    }
+    if p >= 1.0 {
+        return BayerWaveSample { alpha: 1.0, fringe: 0.0, visible: true }
+    }
+    let dx = finite_or_fx(dir_x, 1.0)
+    let dy = finite_or_fx(dir_y, 0.0)
+    let len = std.f32.hypot(dx, dy)
+    let (nx, ny): (f32, f32) = if !len.is_finite() || len < 0.0001 {
+        (1.0, 0.0)
+    } else {
+        (dx / len, dy / len)
+    }
+    let proj = (clamp01(u) - 0.5) * nx + (clamp01(v) - 0.5) * ny
+    let max_proj = 0.5 * (nx.abs() + ny.abs())
+    let norm_pos = if max_proj < 0.0001 { 0.5 } else { clamp01(0.5 + proj / (2.0 * max_proj)) }
+    let gw = if grid_w == 0u32 { 1u32 } else { grid_w }
+    let gh = if grid_h == 0u32 { 1u32 } else { grid_h }
+    let px = (clamp01(u) * (gw - 1u32).to_f32()).to_u32()
+    let py = (clamp01(v) * (gh - 1u32).to_f32()).to_u32()
+    let threshold = bayer4_threshold(px, py)
+    let wave_pos = norm_pos * 0.72 + threshold * 0.28
+    let front = p * 1.12 - 0.06
+    let visible = wave_pos <= front
+    let edge_dist = (wave_pos - front).abs()
+    let fringe = clamp01(1.0 - edge_dist / 0.14)
+    BayerWaveSample {
+        alpha: if visible { 1.0 } else { 0.0 }
+        fringe
+        visible
+    }
+}
+
+/// Returns the Unicode Braille bit mask for dot coordinate `col` in `[0, 1]`, `row` in `[0, 3]`.
+pub fn braille_bit(col: u32, row: u32) -> u8 {
+    if col == 0u32 {
+        match row {
+            0u32 => 0x01u8
+            1u32 => 0x02u8
+            2u32 => 0x04u8
+            3u32 => 0x40u8
+            _ => 0u8
+        }
+    } else if col == 1u32 {
+        match row {
+            0u32 => 0x08u8
+            1u32 => 0x10u8
+            2u32 => 0x20u8
+            3u32 => 0x80u8
+            _ => 0u8
+        }
+    } else {
+        0u8
+    }
+}
+
+/// Encodes an 8-bit Braille dot mask into its Unicode codepoint in `0x2800..0x28FF`.
+pub fn braille_codepoint(mask: u8) -> u32 {
+    0x2800u32 + mask.to_u32()
+}
+
+/// Encodes a row-major 2x4 dot array (`y * 2 + x`) into a Braille bitmask.
+pub fn braille_mask_2x4(dots: [bool; 8]) -> u8 {
+    let m: u8 = 0u8
+    if dots[0] { m = m | 0x01u8 }
+    if dots[2] { m = m | 0x02u8 }
+    if dots[4] { m = m | 0x04u8 }
+    if dots[1] { m = m | 0x08u8 }
+    if dots[3] { m = m | 0x10u8 }
+    if dots[5] { m = m | 0x20u8 }
+    if dots[6] { m = m | 0x40u8 }
+    if dots[7] { m = m | 0x80u8 }
+    m
+}
+
+/// Converts a Braille bitmask into a single-glyph UTF-8 string.
+pub fn braille_char(mask: u8) -> str {
+    std.text.from_scalar(braille_codepoint(mask))
+}
+
+/// Encodes a flat row-major luminance buffer (`width * height`) into rows of Unicode Braille glyphs.
+pub fn encode_braille_grid(lums: [f32], width: u32, height: u32, threshold: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    if width == 0u32 || height == 0u32 {
+        return out
+    }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = lums.len()
+    let by: u64 = 0u64
+    while by < h {
+        let line = ""
+        let bx: u64 = 0u64
+        while bx < w {
+            let mask: u8 = 0u8
+            for dy in 0..4 {
+                for dx in 0..2 {
+                    let px = bx + dx
+                    let py = by + dy
+                    if px < w && py < h {
+                        let idx = py * w + px
+                        if idx < total && clamp01(lums[idx]) >= threshold {
+                            mask = mask | braille_bit(dx.to_u32(), dy.to_u32())
+                        }
+                    }
+                }
+            }
+            std.text.push_scalar(mut line, braille_codepoint(mask))
+            bx += 2u64
+        }
+        out.push(line)
+        by += 4u64
+    }
+    out
+}
+
+/// Maps normalized luminance `[0.0, 1.0]` to an index in `0..count-1`.
+pub fn ascii_ramp_index(lum: f32, count: u64) -> u64 {
+    if count <= 1u64 {
+        return 0u64
+    }
+    let idx = std.f32.round(clamp01(lum) * (count - 1u64).to_f32()).to_u64()
+    if idx >= count { count - 1u64 } else { idx }
+}
+
+/// Maps normalized luminance to a Unicode scalar from `ramp` (`ramp` defaults to `ASCII_RAMP_MINIMAL` when empty).
+pub fn ascii_ramp_scalar(lum: f32, ramp: str) -> u32 {
+    let src = if ramp.is_empty() { ASCII_RAMP_MINIMAL } else { ramp }
+    let chars: Vec<std.text.Char> = []
+    for c in src.chars() {
+        chars.push(c)
+    }
+    if chars.is_empty() {
+        return 32u32
+    }
+    chars[ascii_ramp_index(lum, chars.len())]
+}
+
+/// Encodes a flat row-major luminance buffer into ASCII or block-ramp text rows.
+pub fn encode_ascii_grid(lums: [f32], width: u32, height: u32, ramp: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if width == 0u32 || height == 0u32 {
+        return out
+    }
+    let src = if ramp.is_empty() { ASCII_RAMP_MINIMAL } else { ramp }
+    let palette: Vec<std.text.Char> = []
+    for c in src.chars() {
+        palette.push(c)
+    }
+    let plen = palette.len()
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = lums.len()
+    for y in 0..h {
+        let line = ""
+        for x in 0..w {
+            let idx = y * w + x
+            let lum = if idx < total { lums[idx] } else { 0.0 }
+            if plen == 0u64 {
+                std.text.push_scalar(mut line, 32u32)
+            } else {
+                std.text.push_char(mut line, palette[ascii_ramp_index(lum, plen)])
+            }
+        }
+        out.push(line)
+    }
+    out
+}

@@ -1,0 +1,502 @@
+/// Unit tests for `bui_fx`: determinism by seed, Bayer distribution, Braille encoding,
+/// Game of Life golden frames, text scramble convergence, budget degradation, and zero-motion invariants.
+namespace bui_fx
+
+test "SplitMix64 seed determinism and divergence" {
+    let a = FxSeed.new(42u64)
+    let b = FxSeed.new(42u64)
+    let c = FxSeed.new(43u64)
+    for _ in 0..8 {
+        let va = a.next_u64()
+        let vb = b.next_u64()
+        assert va == vb
+    }
+    let fa = a.next_f32()
+    let fb = b.next_f32()
+    let fc = c.next_f32()
+    assert fa == fb
+    assert fa >= 0.0 && fa < 1.0
+    assert fc >= 0.0 && fc < 1.0
+    assert hash2_u64(42u64, 3i64, 5i64) == hash2_u64(42u64, 3i64, 5i64)
+    assert hash2_u64(42u64, 3i64, 5i64) != hash2_u64(43u64, 3i64, 5i64)
+    let sa = a.split(9u64)
+    let sb = b.split(9u64)
+    assert sa.next_u64() == sb.next_u64()
+}
+
+test "Bayer 2x2, 4x4, and 8x8 threshold matrices cover every rank exactly once" {
+    let seen2 = Vec.filled<u32>(4u64, 0u32)
+    for y in 0..2 {
+        for x in 0..2 {
+            let v = bayer2(x.to_u32(), y.to_u32()).to_u64()
+            seen2[v] += 1u32
+        }
+    }
+    for i in 0..4 {
+        assert seen2[i] == 1u32
+    }
+
+    let seen4 = Vec.filled<u32>(16u64, 0u32)
+    for y in 0..4 {
+        for x in 0..4 {
+            let v = bayer4(x.to_u32(), y.to_u32()).to_u64()
+            seen4[v] += 1u32
+            let th = bayer4_threshold(x.to_u32(), y.to_u32())
+            assert th > 0.0 && th < 1.0
+        }
+    }
+    for i in 0..16 {
+        assert seen4[i] == 1u32
+    }
+
+    let seen8 = Vec.filled<u32>(64u64, 0u32)
+    for y in 0..8 {
+        for x in 0..8 {
+            let v = bayer8(x.to_u32(), y.to_u32()).to_u64()
+            seen8[v] += 1u32
+        }
+    }
+    for i in 0..64 {
+        assert seen8[i] == 1u32
+    }
+
+    // Halftone dot coverage is 1.0 at center (0.5, 0.5) for mid/high lum, 0.0 for zero lum, and strictly monotonic off-center.
+    assert halftone_dot(0.5, 0.5, 0.5, 1.0, 0.0) == 1.0
+    assert halftone_dot(0.5, 0.5, 0.0, 1.0, 0.0) == 0.0
+    assert halftone_dot(0.0, 0.0, 0.5, 1.0, 0.0) == 0.0
+    assert halftone_dot(0.30, 0.5, 0.9, 1.0, 0.0) > halftone_dot(0.30, 0.5, 0.1, 1.0, 0.0)
+
+    // Bayer wave transition endpoints emit zero fringe and clean alpha.
+    let w0 = bayer_wave_transition(0.5, 0.5, 0.0, 1.0, 0.0, 64u32, 64u32)
+    let wm = bayer_wave_transition(0.5, 0.5, 0.5, 1.0, 0.0, 64u32, 64u32)
+    let w1 = bayer_wave_transition(0.5, 0.5, 1.0, 1.0, 0.0, 64u32, 64u32)
+    assert !w0.visible && w0.alpha == 0.0 && w0.fringe == 0.0
+    assert wm.fringe >= 0.0 && wm.fringe <= 1.0
+    assert w1.visible && w1.alpha == 1.0 && w1.fringe == 0.0
+}
+
+test "Braille 2x4 bitmask encoding and ASCII luminance ramp mapping" {
+    assert braille_bit(0u32, 0u32) == 0x01u8
+    assert braille_bit(0u32, 1u32) == 0x02u8
+    assert braille_bit(0u32, 2u32) == 0x04u8
+    assert braille_bit(1u32, 0u32) == 0x08u8
+    assert braille_bit(1u32, 1u32) == 0x10u8
+    assert braille_bit(1u32, 2u32) == 0x20u8
+    assert braille_bit(0u32, 3u32) == 0x40u8
+    assert braille_bit(1u32, 3u32) == 0x80u8
+    assert braille_codepoint(0x00u8) == 0x2800u32
+    assert braille_codepoint(0xffu8) == 0x28ffu32
+    assert braille_mask_2x4([true, false, true, false, true, false, true, true]) == 0xc7u8
+    assert braille_char(0xffu8) == "\u{28FF}"
+    assert braille_char(0x00u8) == "\u{2800}"
+
+    let buf: [f32; 8] = [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0]
+    let rows = encode_braille_grid(buf, 2u32, 4u32, 0.5)
+    assert rows.len() == 1u64
+    // dots (0,0)=0x01, (1,1)=0x10, (0,2)=0x04, (1,3)=0x80 => 0x95
+    assert rows[0] == braille_char(0x95u8)
+
+    assert ascii_ramp_scalar(0.0, ASCII_RAMP_MINIMAL) == 32u32
+    assert ascii_ramp_scalar(1.0, ASCII_RAMP_MINIMAL) == 64u32
+    let arows = encode_ascii_grid([0.0, 1.0], 2u32, 1u32, ASCII_RAMP_MINIMAL)
+    assert arows.len() == 1u64 && arows[0] == " @"
+}
+
+test "waves, noise, curl, caustics, and DAG beam invariants" {
+    let n1 = noise_value_2d(1.7, 2.3, 42u64)
+    let n2 = noise_value_2d(1.7, 2.3, 42u64)
+    assert n1 == n2 && n1 >= 0.0 && n1 <= 1.0
+    let fbm = noise_fbm_2d(0.5, 0.8, 42u64, 4u32)
+    assert fbm >= 0.0 && fbm <= 1.0
+    let warp = domain_warp_fbm(0.4, 0.6, 1.25, 42u64)
+    assert warp >= 0.0 && warp <= 1.0
+    let c = curl_2d(0.5, 0.5, 42u64, 0.02)
+    assert !c.x.is_nan() && !c.y.is_nan()
+    let cs = caustics_sample(0.3, 0.7, 1.5, 42u64)
+    assert cs >= 0.0 && cs <= 1.0
+    let rp = ripple_wave(0.0, 0.0, 0.0, 0.0, 0.5, 10.0, 4.0, 0.5)
+    assert rp >= -1.0 && rp <= 1.0
+
+    // Beam peaks strictly at s == u and decays to zero outside 3*width.
+    assert (beam_along_path(0.5, 0.5, 0.06) - 1.0).abs() < 0.0001
+    assert beam_along_path(0.5, 0.5, 0.06) > beam_along_path(0.56, 0.5, 0.06)
+    assert beam_along_path(0.95, 0.5, 0.06) == 0.0
+}
+
+test "Matrix rain determinism, scramble convergence, split-flap, and typewriter" {
+    let m1 = matrix_rain_cell(4u32, 3u32, 16u32, 1.5, 42u64)
+    let m2 = matrix_rain_cell(4u32, 3u32, 16u32, 1.5, 42u64)
+    assert m1 == m2
+    let grid = matrix_rain_grid(12u32, 6u32, 1.5, 42u64)
+    assert grid.len() == 6u64 && grid[0].len() == 12u64
+
+    let target = "BUILD VERIFIED 100"
+    assert text_scramble(target, 1.0, 42u64) == target
+    let mid_a = text_scramble(target, 0.45, 42u64)
+    let mid_b = text_scramble(target, 0.45, 42u64)
+    assert mid_a == mid_b
+    assert mid_a.len() == target.len()
+    assert mid_a != target
+
+    assert split_flap_char(65u32, 90u32, 0.0) == 65u32
+    assert split_flap_char(65u32, 90u32, 1.0) == 90u32
+    assert split_flap_text("IDLE", "PASS", 1.0) == "PASS"
+    assert split_flap_text("IDLE", "PASS", 0.0) == "IDLE"
+
+    let tw_rm = typewriter_state(12u64, 0.0, 10.0, true)
+    assert tw_rm.visible_chars == 12u64 && tw_rm.done && !tw_rm.cursor_on
+    let tw_mid = typewriter_state(12u64, 0.25, 20.0, false)
+    assert tw_mid.visible_chars == 5u64 && !tw_mid.done
+    assert typewriter_slice("HELLO BLOOD", tw_mid) == "HELLO"
+}
+
+test "Game of Life blinker and glider golden frames" {
+    let b0 = LifeGrid.blinker()
+    let b1 = b0.step(false)
+    let b2 = b1.step(false)
+    assert b0.alive_count() == 3u64 && b1.alive_count() == 3u64 && b2.alive_count() == 3u64
+    // After 1 step blinker is vertical at x=2, y=1..3; after 2 steps it matches b0.
+    assert b1.get(2i64, 1i64, false) && b1.get(2i64, 2i64, false) && b1.get(2i64, 3i64, false)
+    assert !b1.get(1i64, 2i64, false) && !b1.get(3i64, 2i64, false)
+    assert b2 == b0
+
+    // Glider shifts (+1, +1) every 4 generations on a toroidal grid.
+    let g = LifeGrid.glider(12u32, 12u32)
+    let g0 = g.clone()
+    for _ in 0..4 {
+        g = g.step(true)
+    }
+    assert g.alive_count() == 5u64
+    assert g.get(3i64, 2i64, true)
+    assert g.get(4i64, 3i64, true)
+    assert g.get(2i64, 4i64, true)
+    assert g.get(3i64, 4i64, true)
+    assert g.get(4i64, 4i64, true)
+    assert g != g0
+}
+
+test "Gray-Scott, Voronoi, Lissajous, error shake, stroke-dash, and Verlet rope" {
+    let gs0 = GrayScottGrid.new(12u32, 12u32)
+    gs0.seed_center(2u32)
+    let center_idx = 6u64 * 12u64 + 6u64
+    let gs1 = gs0.step_once(GrayScottParams.coral())
+    assert gs1.u[center_idx] >= 0.0 && gs1.u[center_idx] <= 1.0
+    assert gs1.v[center_idx] >= 0.0 && gs1.v[center_idx] <= 1.0
+    assert gs1.v[center_idx] != gs0.v[center_idx]
+
+    let vor = voronoi_2d(1.35, 2.7, 42u64, 0.85)
+    assert vor.f1 >= 0.0 && vor.f2 >= vor.f1 && vor.edge >= 0.0
+
+    let lp = lissajous_point(0.0, 10.0, 8.0, 3.0, 2.0, 0.0)
+    assert lp.x == 0.0 && lp.y == 0.0
+
+    assert error_shake_offset(0.0, 8.0, 3.0) == 0.0
+    assert error_shake_offset(1.0, 8.0, 3.0) == 0.0
+    assert error_shake_offset(0.1, 8.0, 3.0).abs() > 0.5
+
+    let sd0 = checkmark_stroke_dash(0.0, 48.0)
+    let sd1 = checkmark_stroke_dash(1.0, 48.0)
+    assert sd0.dash_offset == 48.0 && sd1.dash_offset == 0.0
+
+    let rope = verlet_rope_new(6u64, 0.0, 0.0, 10.0)
+    for _ in 0..8 {
+        verlet_rope_step(mut rope, 10.0, 400.0, 0.98, 0.016, 6u32)
+    }
+    assert rope[0].x == 0.0 && rope[0].y == 0.0
+    assert rope[5].y > 0.0
+    let dx = rope[1].x - rope[0].x
+    let dy = rope[1].y - rope[0].y
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    assert (len - 10.0).abs() < 0.5
+}
+
+test "budget_tier degrades monotonically and zero-motion invariants hold" {
+    assert budget_tier(.Tiny, 16.0, 16.6) == .Full
+    assert budget_tier(.Heavy, 8.0, 16.6) == .Full
+    assert budget_tier(.Heavy, 12.0, 16.6) == .HalfRes
+    assert budget_tier(.Heavy, 16.0, 16.6) == .LowDensity
+    assert budget_tier(.Heavy, 24.0, 16.6) == .StaticFrame
+    assert budget_tier(.Medium, 10.0, 0.0) == .StaticFrame
+
+    let active_ctx = EffectContext.new(42u64, 800u32, 600u32, 1.5)
+    assert active_ctx.is_motion_allowed()
+    assert active_ctx.effective_time() == 1.5
+    let fg = Rgba8.from_hex(0x8fb0ffu32)
+    let bg = Rgba8.from_hex(0x101116u32)
+    let p_on = ShaderPassDesc.build(.Aurora, active_ctx, 0.4, 0.6, 1.0, 0.0, fg, bg)
+    assert p_on.should_dispatch() && p_on.uniforms.i_active == 1u32
+    assert all_pass_kinds().len() == 9u64
+    assert wgsl_uniform_header().contains("iActive: u32")
+
+    // reduced_motion, hidden, and battery_saver must suppress motion and gate i_active == 0.
+    let rm_ctx = EffectContext.new(42u64, 800u32, 600u32, 1.5)
+    rm_ctx.reduced_motion = true
+    assert !rm_ctx.is_motion_allowed() && rm_ctx.effective_time() == 0.0 && rm_ctx.effective_dt() == 0.0
+    assert rm_ctx.effective_tier() == .StaticFrame
+    let p_rm = ShaderPassDesc.build(.LivingLightMesh, rm_ctx, 0.0, 0.0, 0.0, 0.0, fg, bg)
+    assert !p_rm.should_dispatch() && p_rm.uniforms.i_active == 0u32 && p_rm.uniforms.i_time == 0.0
+
+    let hid_ctx = EffectContext.new(42u64, 800u32, 600u32, 2.5)
+    hid_ctx.hidden = true
+    assert !hid_ctx.is_motion_allowed() && hid_ctx.effective_time() == 0.0
+    assert !ShaderPassDesc.build(.WaterCaustics, hid_ctx, 0.0, 0.0, 0.0, 0.0, fg, bg).should_dispatch()
+
+    let bat_ctx = EffectContext.new(42u64, 800u32, 600u32, 3.0)
+    bat_ctx.battery_saver = true
+    assert !bat_ctx.is_motion_allowed() && bat_ctx.effective_time() == 0.0
+    assert bat_ctx.effective_tier() == .LowDensity
+    assert !ShaderPassDesc.build(.Bloom, bat_ctx, 0.0, 0.0, 0.0, 0.0, fg, bg).should_dispatch()
+}
+
+test "particle emitter determinism, cursor attract/repel, and BLOOD target assembly" {
+    let s1 = ParticleSystem.new(.Sparks, 24u64, 320.0, 200.0, 42u64, 4u32)
+    let s2 = ParticleSystem.new(.Sparks, 24u64, 320.0, 200.0, 42u64, 4u32)
+    let f = ParticleForce.for_kind(.Sparks)
+    s1.step(f, 0.016)
+    s2.step(f, 0.016)
+    assert s1.particles[0].x == s2.particles[0].x && s1.particles[0].y == s2.particles[0].y
+
+    // Cursor attract moves a zero-gravity Dust particle toward cursor; repel pushes away.
+    let att = ParticleSystem.new(.Dust, 1u64, 200.0, 200.0, 7u64, 2u32)
+    att.particles[0].x = 50.0
+    att.particles[0].y = 100.0
+    att.particles[0].vx = 0.0
+    att.particles[0].vy = 0.0
+    let rep = att.clone()
+    let f_att = ParticleForce { gravity_y: 0.0, drag: 1.0, bounce: 0.0, cursor_x: 150.0, cursor_y: 100.0, cursor_strength: 600_000.0 }
+    let f_rep = ParticleForce { gravity_y: 0.0, drag: 1.0, bounce: 0.0, cursor_x: 150.0, cursor_y: 100.0, cursor_strength: -600_000.0 }
+    att.step(f_att, 0.02)
+    rep.step(f_rep, 0.02)
+    assert att.particles[0].x > 50.0
+    assert rep.particles[0].x < 50.0
+
+    // Explode -> Assemble converges strongly toward BLOOD target glyph coordinates.
+    let targets = blood_word_targets(160.0, 100.0, 6.0)
+    assert targets.len() >= 40u64
+    let ps = ParticleSystem.new(.Confetti, targets.len(), 320.0, 200.0, 42u64, 3u32)
+    ps.set_targets(targets.view_of())
+    ps.explode(160.0, 100.0, 180.0, 9u64)
+    for _ in 0..8 {
+        ps.step(ParticleForce.for_kind(.Confetti), 0.02)
+    }
+    let far_dist = ps.avg_target_dist()
+    ps.set_assembling(true)
+    for _ in 0..60 {
+        ps.step(ParticleForce.for_kind(.Confetti), 0.02)
+    }
+    let near_dist = ps.avg_target_dist()
+    assert near_dist < far_dist * 0.25
+}
+
+test "boids flocking speed limits and 2D cloth pin immobility with gravity droop" {
+    let params = BoidsParams.default(320.0, 200.0)
+    let boids = boids_new(18u64, 320.0, 200.0, 42u64)
+    for _ in 0..10 {
+        boids_step(mut boids, params, 0.016)
+    }
+    for b in boids {
+        let spd = std.f32.sqrt(b.vx * b.vx + b.vy * b.vy)
+        assert spd <= params.max_speed + 0.05
+        assert spd >= params.min_speed - 0.05
+        assert b.x >= 0.0 && b.x <= params.width && b.y >= 0.0 && b.y <= params.height
+    }
+
+    let cloth = ClothGrid.new(6u32, 5u32, 20.0, 10.0, 12.0)
+    let top_x0 = cloth.nodes[0].x
+    let top_y0 = cloth.nodes[0].y
+    let top_last_x = cloth.nodes[5].x
+    let bottom_y0 = cloth.nodes[26].y
+    cloth.apply_grab(50.0, 34.0, 20.0, 6.0, 0.0)
+    for _ in 0..12 {
+        cloth.step(80.0, 420.0, 0.98, 0.016, 4u32)
+    }
+    assert cloth.nodes[0].x == top_x0 && cloth.nodes[0].y == top_y0
+    assert cloth.nodes[5].x == top_last_x && cloth.nodes[5].y == top_y0
+    assert cloth.nodes[26].y > bottom_y0
+}
+
+test "Floyd-Steinberg vs Atkinson dithering, mosaic, 7-seg LED, and glitch slice" {
+    let grad: Vec<u8> = []
+    for y in 0..8u64 {
+        for x in 0..16u64 {
+            grad.push(((x * 16u64 + y * 4u64) & 0xffu64).to_u8())
+        }
+    }
+    let fs = dither_floyd_steinberg(grad.view_of(), 16u32, 8u32, 128u8)
+    let ak = dither_atkinson(grad.view_of(), 16u32, 8u32, 128u8)
+    assert fs.len() == 128u64 && ak.len() == 128u64
+    let fs_h1 = dither_buffer_fnv64(fs.view_of())
+    let fs_h2 = dither_buffer_fnv64(dither_floyd_steinberg(grad.view_of(), 16u32, 8u32, 128u8).view_of())
+    let ak_h = dither_buffer_fnv64(ak.view_of())
+    assert fs_h1 == fs_h2
+    assert fs_h1 != ak_h
+    for v in fs {
+        assert v == 0u8 || v == 255u8
+    }
+
+    let mos = mosaic_downsample(grad.view_of(), 16u32, 8u32, 4u32)
+    assert mos.len() == 128u64 && mos[0] == mos[1] && mos[0] == mos[16]
+
+    assert seg7_mask(48u32) == 0x3fu8
+    assert seg7_mask(56u32) == 0x7fu8
+    assert seg7_mask(65u32) == 0x77u8
+    assert seg7_mask(45u32) == 0x40u8
+    assert seg7_mask(58u32) == 0x80u8
+    assert seg7_mask(32u32) == 0x00u8
+    assert seg7_encode_str("08:AF-").len() == 6u64
+
+    let g0 = glitch_slice(4u32, 1.5, 42u64, 0.0)
+    assert !g0.active && g0.offset_x == 0.0 && g0.rgb_split_px == 0.0
+    let ga = glitch_slice(4u32, 1.5, 42u64, 1.0)
+    let gb = glitch_slice(4u32, 1.5, 42u64, 1.0)
+    assert ga == gb
+}
+
+test "3D/iso projection, optics, neon safe mode, plasma, and Mandelbrot/Julia points" {
+    let id = Mat4.identity()
+    let v = Vec3 { x: 1.0, y: 2.0, z: 3.0 }
+    assert id.transform_vec3(v) == v
+    let p_persp = perspective_project(Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 200.0, 4.0, 100.0, 80.0)
+    assert (p_persp.x - 100.0).abs() < 0.001 && (p_persp.y - 80.0).abs() < 0.001
+    let p_iso = iso_project(Vec3 { x: 0.0, y: 0.0, z: 0.0 }, 20.0, 50.0, 50.0)
+    assert p_iso.x == 50.0 && p_iso.y == 50.0
+    assert card_tilt_specular(0.0, 0.0, Vec3 { x: 0.0, y: 0.0, z: 1.0 }, 8.0) > 0.99
+
+    let ray = god_ray_sample(0.3, 0.4, 0.5, 0.5, 0.8, 0.92)
+    assert ray >= 0.0 && ray <= 1.0
+    assert lens_flare_ghosts(0.2, 0.3).len() == 5u64
+    let st = starfield_project(7u32, 1.5, 42u64, 0.3)
+    assert st.alpha >= 0.0 && st.alpha <= 1.0 && st.size > 0.0
+
+    // Safe mode neon stays strictly bounded [0.72, 1.0] (smooth 1.8 Hz <= 3 Hz cosine).
+    for i in 0..40 {
+        let nf = neon_flicker(i.to_f32() * 0.05, 42u64, true)
+        assert nf >= 0.72 && nf <= 1.0
+    }
+
+    let pl = plasma_sample(0.3, 0.7, 1.5)
+    assert pl >= 0.0 && pl <= 1.0
+
+    // Known fractal points: origin stays inside Mandelbrot; (2.0, 0.0) escapes immediately.
+    assert mandelbrot_iter(0.0, 0.0, 32u32) == 32u32
+    assert mandelbrot_iter(2.0, 0.0, 32u32) < 4u32
+    assert julia_iter(0.0, 0.0, 0.0, 0.0, 32u32) == 32u32
+    assert julia_iter(2.5, 0.0, -0.7, 0.27, 32u32) < 2u32
+}
+
+test "all 7 flagship WGSL shaders pass structural validation and gate i_active" {
+    let shaders = all_wgsl_shaders()
+    assert shaders.len() == 7u64
+    for s in shaders {
+        assert wgsl_validate_basic(s.source)
+    }
+    assert !wgsl_validate_basic("")
+    assert !wgsl_validate_basic("@fragment fn f() { let x = u.i_active; ")
+    assert !wgsl_validate_basic("@fragment fn f() { return vec4(0.0); }")
+}
+
+test "math audit regressions: rotated halftone, quintic curl divergence, NaN/Inf/extreme guards, back-lit specular, Julia NaN" {
+    // Rotated halftone dot uses Euclidean fract (x - floor(x)), tiling seamlessly across negative coords.
+    let h_pos = halftone_dot(0.5, 0.5, 0.7, 1.0, 0.0)
+    let h_neg = halftone_dot(-0.5, -0.5, 0.7, 1.0, 0.0)
+    assert (h_pos - h_neg).abs() < 0.001
+    // At 45 deg rotation, (-0.5, 0.5) has negative ru; cell center must still hit dot coverage > 0.5.
+    let rot_hit = halftone_dot(0.0, 0.0, 0.8, 1.0, 0.785398)
+    let rot_neg = halftone_dot(-0.353553, 0.353553, 0.8, 1.0, 0.785398)
+    assert rot_hit.is_finite() && rot_neg.is_finite()
+    // Exact rotated cell center where (ru, rv) = (-0.5, 0.5) -> Euclidean fract = (0.5, 0.5) -> dist = 0 -> coverage = 1.0!
+    let c_neg_u = -0.5 * std.f32.cos(0.785398) + 0.5 * std.f32.sin(0.785398)
+    let c_neg_v = 0.5 * std.f32.sin(0.785398) + 0.5 * std.f32.cos(0.785398)
+    assert (halftone_dot(c_neg_u, c_neg_v, 0.5, 1.0, 0.785398) - 1.0).abs() < 0.01
+
+    // waves_noise quintic fade is C2 continuous across lattice line x = 1.0 and curl_2d is divergence-free.
+    let h: f32 = 0.01
+    let c_xp = curl_2d(1.37 + h, 2.41, 42u64, 0.01)
+    let c_xm = curl_2d(1.37 - h, 2.41, 42u64, 0.01)
+    let c_yp = curl_2d(1.37, 2.41 + h, 42u64, 0.01)
+    let c_ym = curl_2d(1.37, 2.41 - h, 42u64, 0.01)
+    let div = (c_xp.x - c_xm.x) / (2.0 * h) + (c_yp.y - c_ym.y) / (2.0 * h)
+    assert div.abs() < 0.01
+
+    // Extreme and non-finite coordinates never trap with i64 overflow or propagate NaN.
+    assert noise_value_2d(1e20, -1e20, 42u64).is_finite()
+    assert noise_value_2d(std.f32.NAN, std.f32.INFINITY, 42u64).is_finite()
+    let c_inf = curl_2d(0.5, 0.5, 42u64, std.f32.INFINITY)
+    assert c_inf.x.is_finite() && c_inf.y.is_finite()
+    assert ripple_wave(std.f32.NAN, 0.0, 0.0, 0.0, 1.0, 5.0, 2.0, 0.1).is_finite()
+    assert beam_along_path(0.5, 0.5, std.f32.INFINITY) == 1.0
+
+    let v_huge = voronoi_2d(1e20, -1e20, 42u64, 0.8)
+    assert v_huge.f1.is_finite() && v_huge.f2.is_finite()
+
+    // Boids with negative/NaN/tiny arena bounds never trap.
+    let bad_bp = BoidsParams {
+        neighbor_radius: 20.0
+        sep_radius: 8.0
+        sep_weight: 10.0
+        align_weight: 0.5
+        coh_weight: 0.5
+        max_speed: 80.0
+        min_speed: 20.0
+        width: -5.0
+        height: std.f32.NAN
+    }
+    let bs = boids_new(4u64, 20.0, 20.0, 7u64)
+    boids_step(mut bs, bad_bp, 0.016)
+    for b in bs {
+        assert b.x.is_finite() && b.y.is_finite() && b.vx.is_finite() && b.vy.is_finite()
+    }
+
+    // ClothGrid & Verlet rope with NaN forces and coinciding nodes stay finite.
+    let cl = ClothGrid.new(3u32, 3u32, 0.0, 0.0, 10.0)
+    cl.nodes[4].x = cl.nodes[3].x
+    cl.nodes[4].y = cl.nodes[3].y
+    cl.step(std.f32.NAN, std.f32.INFINITY, 0.98, 0.016, 4u32)
+    for nd in cl.nodes {
+        assert nd.x.is_finite() && nd.y.is_finite()
+    }
+    let rp = verlet_rope_new(4u64, 0.0, 0.0, 0.0)
+    verlet_rope_step(mut rp, 10.0, std.f32.NAN, 0.98, 0.016, 4u32)
+    for rn in rp {
+        assert rn.x.is_finite() && rn.y.is_finite()
+    }
+
+    // ParticleSystem with tiny height=2.0 and NaN force stays finite and within [0, height].
+    let ps = ParticleSystem.new(.Sparks, 4u64, 10.0, 2.0, 9u64, 2u32)
+    let bad_pf = ParticleForce {
+        gravity_y: std.f32.NAN
+        drag: 0.98
+        bounce: 0.5
+        cursor_x: std.f32.NAN
+        cursor_y: 0.0
+        cursor_strength: std.f32.INFINITY
+    }
+    ps.step(bad_pf, 0.016)
+    for pt in ps.particles {
+        assert pt.x.is_finite() && pt.y.is_finite() && pt.y >= 0.0 && pt.y <= 2.0
+    }
+
+    // card_tilt_specular returns 0.0 when light is behind the card (n . l <= 0).
+    let back_lit = card_tilt_specular(0.0, 0.0, Vec3 { x: 0.8, y: 0.0, z: -0.6 }, 8.0)
+    assert back_lit == 0.0
+
+    // julia_iter and mandelbrot_iter return 0 immediately on NaN/Inf inputs.
+    assert julia_iter(std.f32.NAN, 0.0, 0.0, 0.0, 32u32) == 0u32
+    assert mandelbrot_iter(std.f32.NAN, 0.0, 32u32) == 0u32
+    assert mandelbrot_iter(std.f32.INFINITY, 0.0, 32u32) == 0u32
+
+    // perspective_project guards behind-camera z >= cam_z and NaN inputs.
+    let behind = perspective_project(Vec3 { x: 1.0, y: 2.0, z: 10.0 }, 200.0, 4.0, 100.0, 80.0)
+    assert behind.depth == 0.25 && behind.x.is_finite() && behind.y.is_finite()
+    let p_nan = perspective_project(Vec3 { x: std.f32.NAN, y: 0.0, z: 0.0 }, std.f32.NAN, 4.0, 0.0, 0.0)
+    assert p_nan.x.is_finite() && p_nan.y.is_finite()
+
+    // Time-based effects guard NaN/Inf/huge timestamps cleanly.
+    assert glitch_slice(2u32, std.f32.INFINITY, 42u64, 1.0).offset_x.is_finite()
+    assert neon_flicker(std.f32.INFINITY, 42u64, false).is_finite()
+    assert starfield_project(3u32, std.f32.NAN, 42u64, 0.3).x.is_finite()
+    assert matrix_rain_cell(1u32, 1u32, 8u32, std.f32.INFINITY, 42u64).brightness.is_finite()
+    let tw_inf = typewriter_state(10u64, std.f32.INFINITY, 20.0, false)
+    assert tw_inf.visible_chars == 10u64 && tw_inf.done
+    assert budget_tier(.Medium, 10.0, std.f32.INFINITY) == .StaticFrame
+}

@@ -1,0 +1,201 @@
+/// Error-diffusion dithering (Floyd-Steinberg and Atkinson), mosaic block downsampling,
+/// 7-segment LED bitmask encoder, and deterministic glitch slice offsets (`caps: []`).
+namespace bui_fx
+
+/// Glitch slice horizontal displacement and chromatic split descriptor (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct GlitchSlice {
+    pub offset_x: f32
+    pub rgb_split_px: f32
+    pub luma_shift: f32
+    pub active: bool
+}
+
+/// Computes a deterministic 64-bit FNV-1a hash over a `u8` buffer for golden verification.
+@overflow(wrap)
+pub fn dither_buffer_fnv64(buf: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    for b in buf {
+        h = (h ^ b.to_u64()) * 0x0000_0100_0000_01b3u64
+    }
+    h
+}
+
+/// Applies deterministic Floyd-Steinberg error-diffusion dithering (`0u8` or `255u8` output).
+pub fn dither_floyd_steinberg(luma: [u8], width: u32, height: u32, threshold: u8) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = w * h
+    let work = Vec.filled<f32>(total, 0.0)
+    let out = Vec.filled<u8>(total, 0u8)
+    if total == 0u64 {
+        return out
+    }
+    for i in 0..total {
+        work[i] = if i < luma.len() { luma[i].to_f32() } else { 0.0 }
+    }
+    let th = threshold.to_f32()
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x
+            let old = std.f32.clamp(work[idx], 0.0, 255.0)
+            let q: f32 = if old >= th { 255.0 } else { 0.0 }
+            out[idx] = if q > 0.0 { 255u8 } else { 0u8 }
+            let err = old - q
+            if x + 1u64 < w {
+                work[idx + 1u64] += err * (7.0 / 16.0)
+            }
+            if y + 1u64 < h {
+                if x > 0u64 {
+                    work[idx + w - 1u64] += err * (3.0 / 16.0)
+                }
+                work[idx + w] += err * (5.0 / 16.0)
+                if x + 1u64 < w {
+                    work[idx + w + 1u64] += err * (1.0 / 16.0)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Applies deterministic Atkinson error-diffusion dithering (distributes 6/8 of error).
+pub fn dither_atkinson(luma: [u8], width: u32, height: u32, threshold: u8) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = w * h
+    let work = Vec.filled<f32>(total, 0.0)
+    let out = Vec.filled<u8>(total, 0u8)
+    if total == 0u64 {
+        return out
+    }
+    for i in 0..total {
+        work[i] = if i < luma.len() { luma[i].to_f32() } else { 0.0 }
+    }
+    let th = threshold.to_f32()
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x
+            let old = std.f32.clamp(work[idx], 0.0, 255.0)
+            let q: f32 = if old >= th { 255.0 } else { 0.0 }
+            out[idx] = if q > 0.0 { 255u8 } else { 0u8 }
+            let share = (old - q) / 8.0
+            if x + 1u64 < w { work[idx + 1u64] += share }
+            if x + 2u64 < w { work[idx + 2u64] += share }
+            if y + 1u64 < h {
+                if x > 0u64 { work[idx + w - 1u64] += share }
+                work[idx + w] += share
+                if x + 1u64 < w { work[idx + w + 1u64] += share }
+            }
+            if y + 2u64 < h {
+                work[idx + 2u64 * w] += share
+            }
+        }
+    }
+    out
+}
+
+/// Downsamples a `width x height` luma buffer into uniform `block x block` averaged mosaic tiles.
+pub fn mosaic_downsample(luma: [u8], width: u32, height: u32, block: u32) -> Vec<u8> {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let total = w * h
+    let out = Vec.filled<u8>(total, 0u8)
+    if total == 0u64 {
+        return out
+    }
+    let bs = if block == 0u32 { 1u64 } else { block.to_u64() }
+    let by: u64 = 0u64
+    while by < h {
+        let bx: u64 = 0u64
+        let y_end = if by + bs < h { by + bs } else { h }
+        while bx < w {
+            let x_end = if bx + bs < w { bx + bs } else { w }
+            let sum: u64 = 0u64
+            let cnt: u64 = 0u64
+            for y in by..y_end {
+                for x in bx..x_end {
+                    let idx = y * w + x
+                    let v = if idx < luma.len() { luma[idx].to_u64() } else { 0u64 }
+                    sum += v
+                    cnt += 1u64
+                }
+            }
+            let avg = if cnt == 0u64 { 0u8 } else { (sum / cnt).to_u8() }
+            for y in by..y_end {
+                for x in bx..x_end {
+                    out[y * w + x] = avg
+                }
+            }
+            bx += bs
+        }
+        by += bs
+    }
+    out
+}
+
+/// Encodes a character to a 7-segment LED bitmask:
+/// `bit0=a, bit1=b, bit2=c, bit3=d, bit4=e, bit5=f, bit6=g, bit7=colon/dp`.
+pub fn seg7_mask(ch: u32) -> u8 {
+    match ch {
+        48u32 => 0x3fu8 // '0'
+        49u32 => 0x06u8 // '1'
+        50u32 => 0x5bu8 // '2'
+        51u32 => 0x4fu8 // '3'
+        52u32 => 0x66u8 // '4'
+        53u32 => 0x6du8 // '5'
+        54u32 => 0x7du8 // '6'
+        55u32 => 0x07u8 // '7'
+        56u32 => 0x7fu8 // '8'
+        57u32 => 0x6fu8 // '9'
+        65u32 => 0x77u8 // 'A'
+        97u32 => 0x77u8 // 'a'
+        66u32 => 0x7cu8 // 'b'
+        98u32 => 0x7cu8 // 'b'
+        67u32 => 0x39u8 // 'C'
+        99u32 => 0x39u8 // 'c'
+        68u32 => 0x5eu8 // 'd'
+        100u32 => 0x5eu8 // 'd'
+        69u32 => 0x79u8 // 'E'
+        101u32 => 0x79u8 // 'e'
+        70u32 => 0x71u8 // 'F'
+        102u32 => 0x71u8 // 'f'
+        45u32 => 0x40u8 // '-'
+        58u32 => 0x80u8 // ':'
+        _ => 0x00u8
+    }
+}
+
+/// Encodes a string into per-glyph 7-segment LED bitmasks.
+pub fn seg7_encode_str(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in s.chars() {
+        let cp: u32 = c
+        out.push(seg7_mask(cp))
+    }
+    out
+}
+
+/// Evaluates deterministic horizontal glitch slice displacement and RGB chromatic split for `row`.
+pub fn glitch_slice(row: u32, t_sec: f32, seed: u64, intensity: f32) -> GlitchSlice {
+    let amp = clamp01(intensity)
+    if amp <= 0.001 {
+        return GlitchSlice { offset_x: 0.0, rgb_split_px: 0.0, luma_shift: 0.0, active: false }
+    }
+    let t = std.f32.clamp(finite_or_fx(t_sec, 0.0), 0.0, 1_000_000_000.0)
+    let tick = std.f32.floor(t * 12.0).to_i64()
+    let band = (row / 3u32).to_i64()
+    let trigger = hash2_f32(seed, band, tick)
+    if trigger > 0.22 * amp {
+        return GlitchSlice { offset_x: 0.0, rgb_split_px: 0.0, luma_shift: 0.0, active: false }
+    }
+    let signed = hash2_f32(splitmix64(seed ^ 47u64), band, tick) * 2.0 - 1.0
+    let split = 1.5 + hash2_f32(splitmix64(seed ^ 83u64), band, tick) * 7.5 * amp
+    let luma = (hash2_f32(splitmix64(seed ^ 131u64), band, tick) - 0.5) * 0.25 * amp
+    GlitchSlice {
+        offset_x: signed * 26.0 * amp
+        rgb_split_px: split
+        luma_shift: luma
+        active: true
+    }
+}

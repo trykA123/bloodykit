@@ -1,0 +1,282 @@
+/// Deterministic Boids flocking solver and 2D Verlet cloth mesh with structural/shear constraints (`caps: []`).
+namespace bui_fx
+
+/// Single 2D Boid agent state (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct Boid {
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+}
+
+/// Steering and speed-limit parameters for Boids flocking (36 bytes).
+@derive(Eq, Show, Copy)
+pub struct BoidsParams {
+    pub neighbor_radius: f32
+    pub sep_radius: f32
+    pub sep_weight: f32
+    pub align_weight: f32
+    pub coh_weight: f32
+    pub max_speed: f32
+    pub min_speed: f32
+    pub width: f32
+    pub height: f32
+}
+
+/// Single 2D Verlet cloth vertex (20 bytes).
+@derive(Eq, Show, Copy)
+pub struct ClothNode {
+    pub x: f32
+    pub y: f32
+    pub old_x: f32
+    pub old_y: f32
+    pub pinned: bool
+}
+
+/// 2D Verlet cloth mesh with pinned top row, structural + shear constraints (`> 64` bytes via `Vec`).
+@derive(Eq, Show)
+pub struct ClothGrid {
+    pub cols: u32
+    pub rows: u32
+    pub rest_len: f32
+    pub nodes: Vec<ClothNode>
+}
+
+/// Default balanced flocking configuration for a `width x height` arena.
+pub fn BoidsParams.default(width: f32, height: f32) -> BoidsParams {
+    BoidsParams {
+        neighbor_radius: 56.0
+        sep_radius: 18.0
+        sep_weight: 28.0
+        align_weight: 0.9
+        coh_weight: 0.35
+        max_speed: 120.0
+        min_speed: 42.0
+        width: std.f32.max(width, 10.0)
+        height: std.f32.max(height, 10.0)
+    }
+}
+
+/// Spawns `count` deterministic Boids inside `[0, width] x [0, height]`.
+pub fn boids_new(count: u64, width: f32, height: f32, seed: u64) -> Vec<Boid> {
+    let rng = FxSeed.new(seed)
+    let out: Vec<Boid> = []
+    let w = std.f32.max(finite_or_fx(width, 100.0), 10.0)
+    let h = std.f32.max(finite_or_fx(height, 100.0), 10.0)
+    for _ in 0..count {
+        let ang = rng.next_f32() * std.f32.TAU
+        let spd = 55.0 + rng.next_f32() * 45.0
+        let (sa, ca) = std.f32.sin_cos(ang)
+        out.push(Boid {
+            x: rng.next_f32() * w
+            y: rng.next_f32() * h
+            vx: ca * spd
+            vy: sa * spd
+        })
+    }
+    out
+}
+
+/// Steps Boids flocking with separation, alignment, cohesion, speed clamping, and soft wall steering.
+pub fn boids_step(mut boids: Vec<Boid>, p: BoidsParams, dt_sec: f32) {
+    let n = boids.len()
+    if n == 0u64 || dt_sec.is_nan() || dt_sec <= 0.0 {
+        return
+    }
+    let dt = std.f32.min(dt_sec, 0.05)
+    let snap = boids.clone()
+    let nr = std.f32.max(finite_or_fx(p.neighbor_radius, 56.0), 1.0)
+    let sr = std.f32.max(finite_or_fx(p.sep_radius, 18.0), 0.5)
+    let sep_w = finite_or_fx(p.sep_weight, 28.0)
+    let ali_w = finite_or_fx(p.align_weight, 0.9)
+    let coh_w = finite_or_fx(p.coh_weight, 0.35)
+    let max_s = std.f32.max(finite_or_fx(p.max_speed, 120.0), 1.0)
+    let min_s = std.f32.min(std.f32.max(finite_or_fx(p.min_speed, 42.0), 0.0), max_s)
+    let w = std.f32.max(finite_or_fx(p.width, 100.0), 1.0)
+    let h = std.f32.max(finite_or_fx(p.height, 100.0), 1.0)
+    let margin = std.f32.min(24.0, std.f32.min(w, h) * 0.25)
+
+    for i in 0..n {
+        let bi = snap[i]
+        let sep_x: f32 = 0.0
+        let sep_y: f32 = 0.0
+        let ali_x: f32 = 0.0
+        let ali_y: f32 = 0.0
+        let coh_x: f32 = 0.0
+        let coh_y: f32 = 0.0
+        let count: u32 = 0u32
+        for j in 0..n {
+            if i == j {
+                continue
+            }
+            let bj = snap[j]
+            let dx = bj.x - bi.x
+            let dy = bj.y - bi.y
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d > 0.001 && d < nr {
+                ali_x += bj.vx
+                ali_y += bj.vy
+                coh_x += bj.x
+                coh_y += bj.y
+                if d < sr {
+                    sep_x -= dx / d
+                    sep_y -= dy / d
+                }
+                count += 1u32
+            }
+        }
+        let nvx = finite_or_fx(bi.vx, min_s)
+        let nvy = finite_or_fx(bi.vy, 0.0)
+        if count > 0u32 {
+            let inv = 1.0 / count.to_f32()
+            nvx += ((ali_x * inv - bi.vx) * ali_w + (coh_x * inv - bi.x) * coh_w + sep_x * sep_w) * dt
+            nvy += ((ali_y * inv - bi.vy) * ali_w + (coh_y * inv - bi.y) * coh_w + sep_y * sep_w) * dt
+        }
+        // Soft boundary steering keeps boids smoothly inside the arena.
+        if bi.x < margin { nvx += 180.0 * dt }
+        else if bi.x > w - margin { nvx -= 180.0 * dt }
+        if bi.y < margin { nvy += 180.0 * dt }
+        else if bi.y > h - margin { nvy -= 180.0 * dt }
+
+        let spd = std.f32.sqrt(nvx * nvx + nvy * nvy)
+        if !spd.is_finite() || spd < 0.0001 {
+            nvx = min_s
+            nvy = 0.0
+        } else if spd > max_s {
+            let s = max_s / spd
+            nvx *= s
+            nvy *= s
+        } else if spd < min_s {
+            let s = min_s / spd
+            nvx *= s
+            nvy *= s
+        }
+        boids[i].vx = nvx
+        boids[i].vy = nvy
+        boids[i].x = std.f32.clamp(finite_or_fx(bi.x + nvx * dt, 0.0), 0.0, w)
+        boids[i].y = std.f32.clamp(finite_or_fx(bi.y + nvy * dt, 0.0), 0.0, h)
+    }
+}
+
+/// Allocates a `cols x rows` Verlet cloth mesh with every top-row vertex pinned.
+pub fn ClothGrid.new(cols: u32, rows: u32, start_x: f32, start_y: f32, rest_len: f32) -> ClothGrid {
+    let cw = if cols < 2u32 { 2u32 } else { cols }
+    let rh = if rows < 2u32 { 2u32 } else { rows }
+    let rl = std.f32.max(rest_len, 1.0)
+    let nodes: Vec<ClothNode> = []
+    for y in 0..rh {
+        for x in 0..cw {
+            let px = start_x + x.to_f32() * rl
+            let py = start_y + y.to_f32() * rl
+            nodes.push(ClothNode {
+                x: px
+                y: py
+                old_x: px
+                old_y: py
+                pinned: y == 0u32
+            })
+        }
+    }
+    ClothGrid { cols: cw, rows: rh, rest_len: rl, nodes }
+}
+
+priv fn relax_pair(mut nodes: Vec<ClothNode>, ia: u64, ib: u64, target: f32) {
+    let a = nodes[ia]
+    let b = nodes[ib]
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let dist = std.f32.sqrt(dx * dx + dy * dy)
+    if dist < 0.0001 {
+        return
+    }
+    let diff = (dist - target) / dist
+    if a.pinned && b.pinned {
+        return
+    } else if a.pinned {
+        nodes[ib].x -= dx * diff
+        nodes[ib].y -= dy * diff
+    } else if b.pinned {
+        nodes[ia].x += dx * diff
+        nodes[ia].y += dy * diff
+    } else {
+        nodes[ia].x += dx * diff * 0.5
+        nodes[ia].y += dy * diff * 0.5
+        nodes[ib].x -= dx * diff * 0.5
+        nodes[ib].y -= dy * diff * 0.5
+    }
+}
+
+/// Applies a localized pointer grab impulse to unpinned cloth nodes inside `radius`.
+pub fn ClothGrid.apply_grab(mut g: ClothGrid, px: f32, py: f32, radius: f32, dx: f32, dy: f32) {
+    let fpx = finite_or_fx(px, 0.0)
+    let fpy = finite_or_fx(py, 0.0)
+    let fdx = finite_or_fx(dx, 0.0)
+    let fdy = finite_or_fx(dy, 0.0)
+    let r = std.f32.max(finite_or_fx(radius, 1.0), 1.0)
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].pinned {
+            continue
+        }
+        let ox = g.nodes[i].x - fpx
+        let oy = g.nodes[i].y - fpy
+        let d = std.f32.sqrt(ox * ox + oy * oy)
+        if d < r {
+            let falloff = 1.0 - d / r
+            g.nodes[i].x += fdx * falloff
+            g.nodes[i].y += fdy * falloff
+        }
+    }
+}
+
+/// Advances the cloth mesh with gravity, horizontal wind, structural and shear distance constraints.
+pub fn ClothGrid.step(
+    mut g: ClothGrid,
+    wind_x: f32,
+    gravity_y: f32,
+    damping: f32,
+    dt_sec: f32,
+    iterations: u32
+) {
+    if dt_sec.is_nan() || dt_sec <= 0.0 || g.nodes.is_empty() {
+        return
+    }
+    let dt = std.f32.min(dt_sec, 0.04)
+    let dt2 = dt * dt
+    let damp = clamp01(damping)
+    let wx = finite_or_fx(wind_x, 0.0)
+    let gy = finite_or_fx(gravity_y, 0.0)
+    let cols = g.cols.to_u64()
+    let rows = g.rows.to_u64()
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].pinned {
+            continue
+        }
+        let vx = (g.nodes[i].x - g.nodes[i].old_x) * damp
+        let vy = (g.nodes[i].y - g.nodes[i].old_y) * damp
+        g.nodes[i].old_x = g.nodes[i].x
+        g.nodes[i].old_y = g.nodes[i].y
+        let wave = std.f32.sin(g.nodes[i].y * 0.08) * 0.35 + 1.0
+        g.nodes[i].x += vx + wx * wave * dt2
+        g.nodes[i].y += vy + gy * dt2
+    }
+    let diag = g.rest_len * std.f32.sqrt(2.0)
+    let iters = if iterations == 0u32 { 1u32 } else { iterations }
+    for _ in 0..iters {
+        for y in 0..rows {
+            for x in 0..cols {
+                let idx = y * cols + x
+                if x + 1u64 < cols {
+                    relax_pair(mut g.nodes, idx, idx + 1u64, g.rest_len)
+                }
+                if y + 1u64 < rows {
+                    relax_pair(mut g.nodes, idx, idx + cols, g.rest_len)
+                }
+                if x + 1u64 < cols && y + 1u64 < rows {
+                    relax_pair(mut g.nodes, idx, idx + cols + 1u64, diag)
+                    relax_pair(mut g.nodes, idx + 1u64, idx + cols, diag)
+                }
+            }
+        }
+    }
+}

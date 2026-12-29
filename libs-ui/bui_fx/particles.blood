@@ -1,0 +1,328 @@
+/// Deterministic particle engine supporting emitter kinds, gravity, drag, bounce,
+/// cursor attract/repel, spring-attraction explode/assemble targets, and fixed-length trails (`caps: []`).
+namespace bui_fx
+
+/// Built-in particle emitter behavior presets.
+@derive(Eq, Show, Copy)
+pub enum EmitterKind {
+    Sparks
+    Confetti
+    Snow
+    Dust
+    Embers
+}
+
+/// Compact particle state (37 bytes, `<= 64` bytes for `@derive(Copy)`).
+@derive(Eq, Show, Copy)
+pub struct Particle {
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+    pub target_x: f32
+    pub target_y: f32
+    pub life: f32
+    pub max_life: f32
+    pub size: f32
+    pub active: bool
+}
+
+/// External force field applied to particles on each simulation step (24 bytes).
+@derive(Eq, Show, Copy)
+pub struct ParticleForce {
+    pub gravity_y: f32
+    pub drag: f32
+    pub bounce: f32
+    pub cursor_x: f32
+    pub cursor_y: f32
+    pub cursor_strength: f32
+}
+
+/// Bounded deterministic particle system with flat trail ring history (`> 64` bytes; borrows by default).
+@derive(Eq, Show)
+pub struct ParticleSystem {
+    pub kind: EmitterKind
+    pub width: f32
+    pub height: f32
+    pub trail_len: u32
+    pub trail_head: u32
+    pub assembling: bool
+    pub particles: Vec<Particle>
+    pub trails: Vec<Vec2>
+}
+
+/// Default physical force parameters tuned for each `EmitterKind`.
+pub fn ParticleForce.for_kind(kind: EmitterKind) -> ParticleForce {
+    match kind {
+        .Sparks => ParticleForce { gravity_y: 420.0, drag: 0.985, bounce: 0.58, cursor_x: 0.0, cursor_y: 0.0, cursor_strength: 0.0 }
+        .Confetti => ParticleForce { gravity_y: 160.0, drag: 0.955, bounce: 0.30, cursor_x: 0.0, cursor_y: 0.0, cursor_strength: 0.0 }
+        .Snow => ParticleForce { gravity_y: 48.0, drag: 0.975, bounce: 0.0, cursor_x: 0.0, cursor_y: 0.0, cursor_strength: 0.0 }
+        .Dust => ParticleForce { gravity_y: -8.0, drag: 0.960, bounce: 0.10, cursor_x: 0.0, cursor_y: 0.0, cursor_strength: 0.0 }
+        .Embers => ParticleForce { gravity_y: -95.0, drag: 0.975, bounce: 0.0, cursor_x: 0.0, cursor_y: 0.0, cursor_strength: 0.0 }
+    }
+}
+
+/// Creates a deterministically seeded particle system with fixed-length trail ring buffers.
+pub fn ParticleSystem.new(
+    kind: EmitterKind,
+    count: u64,
+    width: f32,
+    height: f32,
+    seed: u64,
+    trail_len: u32
+) -> ParticleSystem {
+    let w = std.f32.max(finite_or_fx(width, 100.0), 1.0)
+    let h = std.f32.max(finite_or_fx(height, 100.0), 1.0)
+    let tl = if trail_len == 0u32 {
+        1u32
+    } else if trail_len > 16u32 {
+        16u32
+    } else {
+        trail_len
+    }
+    let rng = FxSeed.new(seed)
+    let particles: Vec<Particle> = []
+    let trails: Vec<Vec2> = []
+    for i in 0..count {
+        let rx = rng.next_f32()
+        let ry = rng.next_f32()
+        let rv = rng.next_f32()
+        let ra = rng.next_f32() * std.f32.TAU
+        let (sra, cra) = std.f32.sin_cos(ra)
+        let (px, py, vx, vy, max_life, size): (f32, f32, f32, f32, f32, f32) = match kind {
+            .Sparks => (
+                w * 0.5,
+                h * 0.65,
+                cra * (80.0 + rv * 180.0),
+                -sra.abs() * (120.0 + rv * 220.0),
+                1.0 + ry * 1.4,
+                2.0 + rx * 2.0,
+            )
+            .Confetti => (
+                rx * w,
+                ry * h * 0.35,
+                (rv - 0.5) * 90.0,
+                -40.0 + ry * 80.0,
+                2.5 + rx * 2.0,
+                4.0 + ry * 2.5,
+            )
+            .Snow => (
+                rx * w,
+                ry * h,
+                (rv - 0.5) * 28.0,
+                20.0 + ry * 35.0,
+                6.0,
+                2.0 + rx * 2.5,
+            )
+            .Dust => (
+                rx * w,
+                ry * h,
+                (rv - 0.5) * 20.0,
+                (rx - 0.5) * 16.0,
+                8.0,
+                1.5 + ry * 2.0,
+            )
+            .Embers => (
+                rx * w,
+                h * (0.75 + ry * 0.25),
+                (rv - 0.5) * 40.0,
+                -(45.0 + rx * 70.0),
+                2.2 + ry * 1.8,
+                2.0 + rv * 2.2,
+            )
+        }
+        particles.push(Particle {
+            x: px
+            y: py
+            vx
+            vy
+            target_x: w * 0.5
+            target_y: h * 0.5
+            life: (i % 10u64).to_f32() * 0.08
+            max_life
+            size
+            active: true
+        })
+        for _ in 0..tl.to_u64() {
+            trails.push(Vec2 { x: px, y: py })
+        }
+    }
+    ParticleSystem {
+        kind
+        width: w
+        height: h
+        trail_len: tl
+        trail_head: 0u32
+        assembling: false
+        particles
+        trails
+    }
+}
+
+/// Assigns spring-attraction assembly targets `(x, y)` to particles modulo `targets.len()`.
+pub fn ParticleSystem.set_targets(mut sys: ParticleSystem, targets: [Vec2]) {
+    let tlen = targets.len()
+    if tlen == 0u64 {
+        return
+    }
+    for i in 0..sys.particles.len() {
+        let tgt = targets[i % tlen]
+        sys.particles[i].target_x = tgt.x
+        sys.particles[i].target_y = tgt.y
+    }
+}
+
+/// Disables assembly and launches particles radially outward from `(cx, cy)`.
+pub fn ParticleSystem.explode(mut sys: ParticleSystem, cx: f32, cy: f32, power: f32, seed: u64) {
+    sys.assembling = false
+    let rng = FxSeed.new(seed)
+    let fcx = finite_or_fx(cx, sys.width * 0.5)
+    let fcy = finite_or_fx(cy, sys.height * 0.5)
+    let mag = std.f32.max(finite_or_fx(power, 100.0), 10.0)
+    for i in 0..sys.particles.len() {
+        let ang = rng.next_f32() * std.f32.TAU
+        let (sa, ca) = std.f32.sin_cos(ang)
+        let spd = mag * (0.45 + rng.next_f32() * 0.9)
+        let dx = sys.particles[i].x - fcx
+        let dy = sys.particles[i].y - fcy
+        let d = std.f32.sqrt(dx * dx + dy * dy)
+        if d > 1.0 {
+            sys.particles[i].vx = (dx / d) * spd + ca * mag * 0.25
+            sys.particles[i].vy = (dy / d) * spd + sa * mag * 0.25
+        } else {
+            sys.particles[i].vx = ca * spd
+            sys.particles[i].vy = sa * spd
+        }
+        sys.particles[i].life = 0.0
+    }
+}
+
+/// Enables or disables spring attraction toward assigned particle targets.
+pub fn ParticleSystem.set_assembling(mut sys: ParticleSystem, on: bool) {
+    sys.assembling = on
+}
+
+/// Advances all particles by `dt_sec`, recording trail history in the flat ring buffer.
+pub fn ParticleSystem.step(mut sys: ParticleSystem, force: ParticleForce, dt_sec: f32) {
+    if dt_sec.is_nan() || dt_sec <= 0.0 || sys.particles.is_empty() {
+        return
+    }
+    let dt = std.f32.min(dt_sec, 0.05)
+    let drag = clamp01(force.drag)
+    let grav_y = finite_or_fx(force.gravity_y, 0.0)
+    let bounce = clamp01(force.bounce)
+    let cur_x = finite_or_fx(force.cursor_x, 0.0)
+    let cur_y = finite_or_fx(force.cursor_y, 0.0)
+    let cur_str = finite_or_fx(force.cursor_strength, 0.0)
+    let tl = sys.trail_len.to_u64()
+    sys.trail_head = (sys.trail_head + 1u32) % sys.trail_len
+    let head = sys.trail_head.to_u64()
+    let has_cursor = cur_str.abs() > 0.01
+    let floor_y = std.f32.max(sys.height - 2.0, 0.0)
+    let ceil_y = std.f32.min(2.0, floor_y)
+
+    for i in 0..sys.particles.len() {
+        let px = sys.particles[i].x
+        let py = sys.particles[i].y
+        let vx = sys.particles[i].vx
+        let vy = sys.particles[i].vy
+
+        if sys.assembling {
+            let tx = sys.particles[i].target_x
+            let ty = sys.particles[i].target_y
+            vx += (tx - px) * 28.0 * dt
+            vy += (ty - py) * 28.0 * dt
+            vx *= 0.86
+            vy *= 0.86
+        } else {
+            vy += grav_y * dt
+            if has_cursor {
+                let dx = cur_x - px
+                let dy = cur_y - py
+                let d2 = dx * dx + dy * dy + 220.0
+                let pull = cur_str / d2
+                vx += dx * pull * dt
+                vy += dy * pull * dt
+            }
+            vx *= drag
+            vy *= drag
+        }
+
+        px += vx * dt
+        py += vy * dt
+
+        if !sys.assembling {
+            if py >= floor_y {
+                py = floor_y
+                if bounce > 0.0 {
+                    vy = -vy.abs() * bounce
+                } else {
+                    py = ceil_y
+                }
+            } else if py < 0.0 {
+                py = if grav_y < 0.0 { floor_y } else { 0.0 }
+            }
+            if px < 0.0 {
+                px = 0.0
+                vx = vx.abs() * 0.6
+            } else if px > sys.width {
+                px = sys.width
+                vx = -vx.abs() * 0.6
+            }
+        }
+
+        sys.particles[i].x = px
+        sys.particles[i].y = py
+        sys.particles[i].vx = vx
+        sys.particles[i].vy = vy
+        sys.particles[i].life += dt
+        if sys.particles[i].life >= sys.particles[i].max_life {
+            sys.particles[i].life = 0.0
+        }
+        sys.trails[i * tl + head] = Vec2 { x: px, y: py }
+    }
+}
+
+/// Computes mean Euclidean distance from particles to their assigned targets.
+pub fn ParticleSystem.avg_target_dist(sys: ParticleSystem) -> f32 {
+    if sys.particles.is_empty() {
+        return 0.0
+    }
+    let sum: f32 = 0.0
+    for p in sys.particles {
+        let dx = p.target_x - p.x
+        let dy = p.target_y - p.y
+        sum += std.f32.sqrt(dx * dx + dy * dy)
+    }
+    sum / sys.particles.len().to_f32()
+}
+
+/// Generates 5x7 dot-matrix assembly target points spelling `"BLOOD"` centered near `(ox, oy)`.
+pub fn blood_word_targets(ox: f32, oy: f32, step: f32) -> Vec<Vec2> {
+    let glyph_rows: [str; 5] = [
+        "1110.1000.0110.0110.1110",
+        "1001.1000.1001.1001.1001",
+        "1110.1000.1001.1001.1001",
+        "1001.1000.1001.1001.1001",
+        "1110.1111.0110.0110.1110",
+    ]
+    let out: Vec<Vec2> = []
+    let sp = std.f32.max(step, 1.0)
+    let w_half = 11.5 * sp
+    let h_half = 2.0 * sp
+    for ry in 0..5u64 {
+        let row = glyph_rows[ry]
+        let cx: u64 = 0u64
+        for c in row.chars() {
+            let cp: u32 = c
+            if cp == 49u32 {
+                out.push(Vec2 {
+                    x: ox - w_half + cx.to_f32() * sp
+                    y: oy - h_half + ry.to_f32() * sp
+                })
+            }
+            cx += 1u64
+        }
+    }
+    out
+}

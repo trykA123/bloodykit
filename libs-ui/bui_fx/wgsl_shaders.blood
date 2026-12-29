@@ -1,0 +1,289 @@
+/// Complete self-contained WGSL shader source pack matching `FxUniforms` (`i_active: u32` idle gate, `caps: []`).
+namespace bui_fx
+
+/// Metadata entry pairing a real WGSL shader source with its cost class and frame-rate cap.
+@derive(Eq, Show)
+pub struct WgslShaderEntry {
+    pub id: str
+    pub label: str
+    pub cost: CostClass
+    pub max_fps: u32
+    pub source: str
+}
+
+/// 4x4 ordered Bayer dither wave card transition with narrow RGB chromatic fringe.
+pub const WGSL_BAYER_DITHER_WAVE: str = """
+struct FxUniforms {
+  i_active: u32,
+  i_seed: u32,
+  i_time: f32,
+  i_tier: u32,
+  i_res: vec2<f32>,
+  i_params: vec4<f32>,
+  i_color0: vec4<f32>,
+  i_color1: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: FxUniforms;
+fn bayer2(x: u32, y: u32) -> f32 {
+  let k = ((y & 1u) << 1u) | (x & 1u);
+  if (k == 0u) { return 0.0; }
+  if (k == 1u) { return 2.0; }
+  if (k == 2u) { return 3.0; }
+  return 1.0;
+}
+fn bayer4(p: vec2<u32>) -> f32 {
+  return (4.0 * bayer2(p.x, p.y) + bayer2(p.x >> 1u, p.y >> 1u) + 0.5) / 16.0;
+}
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  if (u.i_active == 0u) { return vec4<f32>(0.0); }
+  let uv = pos.xy / max(u.i_res, vec2<f32>(1.0));
+  let dir = normalize(vec2<f32>(u.i_params.y, u.i_params.z) + vec2<f32>(0.0001));
+  let proj = clamp(dot(uv - 0.5, dir) + 0.5, 0.0, 1.0);
+  let cell = vec2<u32>(floor(pos.xy / 4.0));
+  let th = bayer4(cell);
+  let wave = proj * 0.72 + th * 0.28;
+  let front = clamp(u.i_params.x, 0.0, 1.0) * 1.12 - 0.06;
+  let mask = step(wave, front);
+  let edge = clamp(1.0 - abs(wave - front) / 0.12, 0.0, 1.0) * u.i_params.w;
+  let col = mix(u.i_color1.rgb, u.i_color0.rgb, mask);
+  return vec4<f32>(col + vec3<f32>(edge * 0.65, edge * 0.15, edge * 0.85), max(mask, edge));
+}
+"""
+
+/// Rounded-rectangle SDF border normal illuminated by the pointer coordinate.
+pub const WGSL_SPECULAR_RIM: str = """
+struct FxUniforms {
+  i_active: u32,
+  i_seed: u32,
+  i_time: f32,
+  i_tier: u32,
+  i_res: vec2<f32>,
+  i_params: vec4<f32>,
+  i_color0: vec4<f32>,
+  i_color1: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: FxUniforms;
+fn sd_round_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+  let q = abs(p) - b + vec2<f32>(r);
+  return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  if (u.i_active == 0u) { return vec4<f32>(0.0); }
+  let uv = pos.xy / max(u.i_res, vec2<f32>(1.0));
+  let half_ext = u.i_res * 0.5 - vec2<f32>(1.0);
+  let p = pos.xy - u.i_res * 0.5;
+  let d = sd_round_box(p, half_ext, max(u.i_params.z, 8.0));
+  let rim = 1.0 - smoothstep(0.0, 2.0, abs(d));
+  let light = u.i_params.xy * u.i_res;
+  let dir = normalize(light - pos.xy + vec2<f32>(0.001));
+  let nrm = normalize(p + vec2<f32>(0.001));
+  let spec = pow(max(dot(nrm, dir), 0.0), 6.0);
+  return vec4<f32>(u.i_color0.rgb * (0.25 + spec * 0.95) * rim, rim);
+}
+"""
+
+/// Domain-warped 3-color living light mesh with subtle triangular film grain.
+pub const WGSL_LIVING_LIGHT_MESH: str = """
+struct FxUniforms {
+  i_active: u32,
+  i_seed: u32,
+  i_time: f32,
+  i_tier: u32,
+  i_res: vec2<f32>,
+  i_params: vec4<f32>,
+  i_color0: vec4<f32>,
+  i_color1: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: FxUniforms;
+fn hash21(p: vec2<f32>) -> f32 {
+  let q = fract(p * vec2<f32>(123.34, 456.21));
+  let r = q + dot(q, q + 45.32);
+  return fract(r.x * r.y);
+}
+fn noise(p: vec2<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let s = f * f * (3.0 - 2.0 * f);
+  return mix(
+    mix(hash21(i), hash21(i + vec2<f32>(1.0, 0.0)), s.x),
+    mix(hash21(i + vec2<f32>(0.0, 1.0)), hash21(i + vec2<f32>(1.0, 1.0)), s.x),
+    s.y
+  );
+}
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  if (u.i_active == 0u) { return vec4<f32>(0.0); }
+  let uv = pos.xy / max(u.i_res, vec2<f32>(1.0));
+  let t = u.i_time * 0.14;
+  let w = vec2<f32>(noise(uv * 2.5 + vec2<f32>(t, -t)), noise(uv * 2.8 + vec2<f32>(4.1 - t, 1.7 + t)));
+  let q = noise((uv + (w - 0.5) * 0.65) * 3.1 + vec2<f32>(t * 0.5));
+  let grain = (hash21(pos.xy + vec2<f32>(u.i_time)) - 0.5) * (1.5 / 255.0);
+  let base = mix(u.i_color1.rgb, u.i_color0.rgb, smoothstep(0.25, 0.85, q) * 0.65);
+  return vec4<f32>(base + vec3<f32>(grain), 1.0);
+}
+"""
+
+/// Barrel-curved CRT composite with phosphor scanlines and RGB chromatic separation.
+pub const WGSL_CRT_CHROMATIC: str = """
+struct FxUniforms {
+  i_active: u32,
+  i_seed: u32,
+  i_time: f32,
+  i_tier: u32,
+  i_res: vec2<f32>,
+  i_params: vec4<f32>,
+  i_color0: vec4<f32>,
+  i_color1: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: FxUniforms;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_smp: sampler;
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  if (u.i_active == 0u) { return vec4<f32>(0.0); }
+  let uv = pos.xy / max(u.i_res, vec2<f32>(1.0));
+  let cc = uv - 0.5;
+  let warp = cc * (1.0 + dot(cc, cc) * (0.14 * u.i_params.x)) + 0.5;
+  if (warp.x < 0.0 || warp.x > 1.0 || warp.y < 0.0 || warp.y > 1.0) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+  let split = (0.004 * u.i_params.y);
+  let r = textureSample(src_tex, src_smp, warp + vec2<f32>(split, 0.0)).r;
+  let g = textureSample(src_tex, src_smp, warp).g;
+  let b = textureSample(src_tex, src_smp, warp - vec2<f32>(split, 0.0)).b;
+  let scan = 0.86 + 0.14 * sin(pos.y * 2.1);
+  return vec4<f32>(vec3<f32>(r, g, b) * scan, 1.0);
+}
+"""
+
+/// Animated dual-layer interference water caustics ridge shader.
+pub const WGSL_WATER_CAUSTICS: str = """
+struct FxUniforms {
+  i_active: u32,
+  i_seed: u32,
+  i_time: f32,
+  i_tier: u32,
+  i_res: vec2<f32>,
+  i_params: vec4<f32>,
+  i_color0: vec4<f32>,
+  i_color1: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: FxUniforms;
+fn caustic_layer(p: vec2<f32>, t: f32) -> f32 {
+  let a = sin(p.x * 3.1 + t + sin(p.y * 2.4 - t * 0.7));
+  let b = cos(p.y * 2.9 - t * 0.9 + cos(p.x * 2.2 + t * 0.6));
+  return 1.0 - abs(a * b);
+}
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  if (u.i_active == 0u) { return vec4<f32>(0.0); }
+  let uv = pos.xy / max(u.i_res, vec2<f32>(1.0));
+  let c1 = caustic_layer(uv * 5.2, u.i_time * 0.8);
+  let c2 = caustic_layer(uv * 6.1 + vec2<f32>(1.8, -1.2), -u.i_time * 0.65);
+  let ridge = pow(clamp((c1 * c1 + c2 * c2) * 0.5, 0.0, 1.0), 3.0);
+  return vec4<f32>(mix(u.i_color1.rgb, u.i_color0.rgb, ridge) + vec3<f32>(ridge * 0.25), 1.0);
+}
+"""
+
+/// Soft aurora curtain blended with animated cellular Voronoi edges.
+pub const WGSL_VORONOI_AURORA: str = """
+struct FxUniforms {
+  i_active: u32,
+  i_seed: u32,
+  i_time: f32,
+  i_tier: u32,
+  i_res: vec2<f32>,
+  i_params: vec4<f32>,
+  i_color0: vec4<f32>,
+  i_color1: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: FxUniforms;
+fn hash22(p: vec2<f32>) -> vec2<f32> {
+  let k = vec2<f32>(dot(p, vec2<f32>(127.1, 311.7)), dot(p, vec2<f32>(269.5, 183.3)));
+  return fract(sin(k) * 43758.5453);
+}
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  if (u.i_active == 0u) { return vec4<f32>(0.0); }
+  let uv = (pos.xy / max(u.i_res, vec2<f32>(1.0))) * vec2<f32>(5.0, 3.0);
+  let ip = floor(uv);
+  let fp = fract(uv);
+  var md = 8.0;
+  for (var y = -1; y <= 1; y = y + 1) {
+    for (var x = -1; x <= 1; x = x + 1) {
+      let g = vec2<f32>(f32(x), f32(y));
+      let h = hash22(ip + g);
+      let pt = g + 0.5 + 0.35 * sin(u.i_time * 0.7 + h * 6.2831);
+      md = min(md, length(pt - fp));
+    }
+  }
+  let aura = smoothstep(0.0, 0.9, md);
+  return vec4<f32>(mix(u.i_color0.rgb, u.i_color1.rgb, aura), 1.0);
+}
+"""
+
+/// Gaussian traveling beam pulse flowing along a normalized CI/CD DAG edge.
+pub const WGSL_DAG_BEAM: str = """
+struct FxUniforms {
+  i_active: u32,
+  i_seed: u32,
+  i_time: f32,
+  i_tier: u32,
+  i_res: vec2<f32>,
+  i_params: vec4<f32>,
+  i_color0: vec4<f32>,
+  i_color1: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u: FxUniforms;
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  if (u.i_active == 0u) { return vec4<f32>(0.0); }
+  let uv = pos.xy / max(u.i_res, vec2<f32>(1.0));
+  let head = fract(u.i_time * max(u.i_params.x, 0.25));
+  let w = max(u.i_params.y, 0.05);
+  let d = (uv.x - head) / w;
+  let pulse = exp(-0.5 * d * d);
+  let line = 1.0 - smoothstep(0.0, 0.08, abs(uv.y - 0.5));
+  let intensity = pulse * line;
+  return vec4<f32>(mix(u.i_color1.rgb, u.i_color0.rgb, intensity), max(line * 0.35, intensity));
+}
+"""
+
+/// Returns all 7 flagship WGSL shader sources paired with cost class and FPS caps.
+pub fn all_wgsl_shaders() -> Vec<WgslShaderEntry> {
+    [
+        WgslShaderEntry { id: "bayer_dither_wave", label: "4x4 Bayer dither wave", cost: .Tiny, max_fps: 60u32, source: WGSL_BAYER_DITHER_WAVE },
+        WgslShaderEntry { id: "specular_rim", label: "SDF specular rim", cost: .Tiny, max_fps: 60u32, source: WGSL_SPECULAR_RIM },
+        WgslShaderEntry { id: "living_light_mesh", label: "Living light mesh", cost: .Medium, max_fps: 30u32, source: WGSL_LIVING_LIGHT_MESH },
+        WgslShaderEntry { id: "crt_chromatic", label: "CRT chromatic split", cost: .Light, max_fps: 60u32, source: WGSL_CRT_CHROMATIC },
+        WgslShaderEntry { id: "water_caustics", label: "Water caustics", cost: .Heavy, max_fps: 30u32, source: WGSL_WATER_CAUSTICS },
+        WgslShaderEntry { id: "voronoi_aurora", label: "Voronoi aurora", cost: .Medium, max_fps: 30u32, source: WGSL_VORONOI_AURORA },
+        WgslShaderEntry { id: "dag_beam", label: "DAG Gaussian beam", cost: .Tiny, max_fps: 60u32, source: WGSL_DAG_BEAM },
+    ]
+}
+
+/// Performs basic structural sanity validation on a WGSL fragment shader source string:
+/// non-empty, balanced braces/parens, contains `@fragment`, and gates idle cost on `i_active`.
+pub fn wgsl_validate_basic(src: str) -> bool {
+    if src.is_empty() || !src.contains("@fragment") || !src.contains("i_active") {
+        return false
+    }
+    if src.contains("TODO") || src.contains("FIXME") {
+        return false
+    }
+    let brace: i64 = 0i64
+    let paren: i64 = 0i64
+    for c in src.chars() {
+        let cp: u32 = c
+        if cp == 123u32 { brace += 1i64 }
+        else if cp == 125u32 {
+            brace -= 1i64
+            if brace < 0i64 { return false }
+        } else if cp == 40u32 { paren += 1i64 }
+        else if cp == 41u32 {
+            paren -= 1i64
+            if paren < 0i64 { return false }
+        }
+    }
+    brace == 0i64 && paren == 0i64
+}
