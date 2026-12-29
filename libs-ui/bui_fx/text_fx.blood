@@ -1,0 +1,218 @@
+/// Deterministic Matrix digital rain, text scramble/decode, split-flap wheel, and UTF-8 safe typewriter (`caps: []`).
+namespace bui_fx
+
+/// Single deterministic Matrix digital rain cell sample (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct MatrixSample {
+    pub glyph: u32
+    pub brightness: f32
+    pub is_head: bool
+    pub active: bool
+}
+
+/// Crisp alphanumeric/symbol glyph alphabet for Matrix rain and text scramble.
+priv const SCRAMBLE_WHEEL: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#$%&*+-/<>=?"
+/// Split-flap departure board wheel (uppercase letters, digits, punctuation, space).
+priv const FLAP_WHEEL: str = " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.:/"
+/// Half-width Matrix rain glyph set (clean readable ASCII + katakana-inspired symbols).
+priv const MATRIX_GLYPHS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ*+-=<>#%/:"
+
+priv fn wheel_chars(src: str) -> Vec<std.text.Char> {
+    let out: Vec<std.text.Char> = []
+    for c in src.chars() {
+        out.push(c)
+    }
+    out
+}
+
+priv fn find_char_index(wheel: [std.text.Char], cp: u32) -> Option<u64> {
+    for i in 0..wheel.len() {
+        if wheel[i] == cp {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Evaluates one deterministic Matrix digital rain cell at `(col, row)` for time `t_sec` and `seed`.
+pub fn matrix_rain_cell(col: u32, row: u32, rows: u32, t_sec: f32, seed: u64) -> MatrixSample {
+    if rows == 0u32 {
+        return MatrixSample { glyph: 32u32, brightness: 0.0, is_head: false, active: false }
+    }
+    let t = std.f32.clamp(finite_or_fx(t_sec, 0.0), -1_000_000_000.0, 1_000_000_000.0)
+    let col_seed = hash2_u64(seed, col.to_i64(), 7i64)
+    let speed = 3.5 + (col_seed & 0xffu64).to_f32() / 255.0 * 6.5
+    let phase = ((col_seed >> 8u64) & 0xffffu64).to_f32() / 65535.0
+    let trail_len = 4.0 + ((col_seed >> 24u64) & 0xffu64).to_f32() / 255.0 * std.f32.max(rows.to_f32() * 0.65, 5.0)
+    let cycle = rows.to_f32() + trail_len + 2.0
+    let head = std.f32.rem_euclid(t * speed + phase * cycle, cycle)
+    let dist = head - row.to_f32()
+    if dist < -0.15 || dist > trail_len {
+        return MatrixSample { glyph: 32u32, brightness: 0.0, is_head: false, active: false }
+    }
+    let is_head = dist <= 0.85
+    let brightness = if is_head {
+        1.0
+    } else {
+        clamp01(1.0 - dist / trail_len)
+    }
+    let glyphs = wheel_chars(MATRIX_GLYPHS)
+    let tick = std.f32.floor(t * (if is_head { 14.0 } else { 4.5 })).to_i64()
+    let g_hash = hash2_u64(seed ^ col.to_u64(), row.to_i64(), tick)
+    let idx = g_hash % glyphs.len()
+    MatrixSample {
+        glyph: glyphs[idx]
+        brightness
+        is_head
+        active: true
+    }
+}
+
+/// Renders a full deterministic Matrix rain character frame as `rows` strings of width `cols`.
+pub fn matrix_rain_grid(cols: u32, rows: u32, t_sec: f32, seed: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for r in 0..rows {
+        let line = ""
+        for c in 0..cols {
+            let sample = matrix_rain_cell(c, r, rows, t_sec, seed)
+            std.text.push_scalar(mut line, sample.glyph)
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+/// Deterministically scrambles `target` toward exact convergence at `progress = 1.0`.
+/// Preserves spaces and guarantees `text_scramble(target, 1.0, seed) == target`.
+pub fn text_scramble(target: str, progress: f32, seed: u64) -> str {
+    let p = clamp01(progress)
+    if p >= 1.0 {
+        return target.clone()
+    }
+    let wheel = wheel_chars(SCRAMBLE_WHEEL)
+    let chars = wheel_chars(target)
+    let n = chars.len()
+    if n == 0u64 {
+        return ""
+    }
+    let out = ""
+    let step_tick = std.f32.floor(p * 24.0).to_i64()
+    for i in 0..n {
+        let cp = chars[i]
+        if cp == 32u32 || cp == 9u32 || cp == 10u32 {
+            std.text.push_scalar(mut out, cp)
+            continue
+        }
+        let base_pos = (i.to_f32() + 0.5) / n.to_f32()
+        let jitter = (hash2_f32(seed, i.to_i64(), 19i64) - 0.5) * 0.25
+        let lock_at = clamp01(base_pos * 0.78 + 0.10 + jitter)
+        if p >= lock_at && p > 0.0 {
+            std.text.push_scalar(mut out, cp)
+        } else {
+            let idx = hash2_u64(seed, i.to_i64(), step_tick) % wheel.len()
+            std.text.push_scalar(mut out, wheel[idx])
+        }
+    }
+    out
+}
+
+/// Steps a single split-flap wheel character from `from` to `to` over `progress` in `[0.0, 1.0]`.
+pub fn split_flap_char(from: u32, to: u32, progress: f32) -> u32 {
+    let p = clamp01(progress)
+    if p <= 0.0 {
+        return from
+    }
+    if p >= 1.0 || from == to {
+        return to
+    }
+    let wheel = wheel_chars(FLAP_WHEEL)
+    let wlen = wheel.len()
+    let start_i = find_char_index(wheel.view_of(), from) ?? 0u64
+    let end_i = find_char_index(wheel.view_of(), to) ?? 0u64
+    if end_i == start_i {
+        return to
+    }
+    let steps = if end_i > start_i { end_i - start_i } else { wlen - start_i + end_i }
+    let adv = std.f32.floor(p * steps.to_f32()).to_u64()
+    if adv >= steps {
+        to
+    } else {
+        wheel[(start_i + adv) % wlen]
+    }
+}
+
+/// Steps an entire split-flap string from `from` to `to` with slight per-column stagger.
+pub fn split_flap_text(from: str, to: str, progress: f32) -> str {
+    let p = clamp01(progress)
+    if p >= 1.0 {
+        return to.clone()
+    }
+    if p <= 0.0 {
+        return from.clone()
+    }
+    let fc = wheel_chars(from)
+    let tc = wheel_chars(to)
+    let n = if fc.len() > tc.len() { fc.len() } else { tc.len() }
+    let out = ""
+    for i in 0..n {
+        let a: u32 = if i < fc.len() { fc[i] } else { 32u32 }
+        let b: u32 = if i < tc.len() { tc[i] } else { 32u32 }
+        let delay = if n <= 1u64 { 0.0 } else { (i.to_f32() / (n - 1u64).to_f32()) * 0.35 }
+        let local_p = clamp01((p - delay) / (1.0 - delay))
+        std.text.push_scalar(mut out, split_flap_char(a, b, local_p))
+    }
+    out
+}
+
+/// Typewriter cursor progress state (12 bytes).
+@derive(Eq, Show, Copy)
+pub struct TypewriterState {
+    pub visible_chars: u64
+    pub cursor_on: bool
+    pub done: bool
+}
+
+/// Computes deterministic typewriter character count and cursor blink state.
+/// Immediately completes with cursor off when `reduced_motion` is true.
+pub fn typewriter_state(total_chars: u64, t_sec: f32, chars_per_sec: f32, reduced_motion: bool) -> TypewriterState {
+    if reduced_motion || total_chars == 0u64 {
+        return TypewriterState { visible_chars: total_chars, cursor_on: false, done: true }
+    }
+    let raw_cps = finite_or_fx(chars_per_sec, 24.0)
+    let cps = if raw_cps <= 0.0 { 24.0 } else { raw_cps }
+    let shown = if t_sec.is_nan() || t_sec <= 0.0 {
+        0u64
+    } else if !t_sec.is_finite() {
+        total_chars
+    } else {
+        let prod = t_sec.to_f64() * cps.to_f64()
+        if prod >= total_chars.to_f64() {
+            total_chars
+        } else {
+            std.f64.floor(prod).to_u64()
+        }
+    }
+    let clamped = if shown >= total_chars { total_chars } else { shown }
+    let done = clamped >= total_chars
+    let t_fin = finite_or_fx(t_sec, 0.0)
+    let blink_phase = std.f32.rem_euclid(std.f32.max(t_fin, 0.0), 1.0)
+    TypewriterState {
+        visible_chars: clamped
+        cursor_on: !done || blink_phase < 0.5
+        done
+    }
+}
+
+/// Slices `text` safely by Unicode scalar count for typewriter rendering.
+pub fn typewriter_slice(text: str, state: TypewriterState) -> str {
+    let out = ""
+    let count: u64 = 0u64
+    for c in text.chars() {
+        if count >= state.visible_chars {
+            break
+        }
+        std.text.push_char(mut out, c)
+        count += 1u64
+    }
+    out
+}

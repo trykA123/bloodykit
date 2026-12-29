@@ -1,0 +1,311 @@
+/// Pure software 3D/isometric projection, tilt specular lighting, god rays, lens flare,
+/// starfield warp, safe-mode neon flicker (`<= 3 Hz`), plasma, and Julia/Mandelbrot evaluators (`caps: []`).
+namespace bui_fx
+
+/// Compact 3D floating-point vector (12 bytes).
+@derive(Eq, Show, Copy)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// Row-major 4x4 transformation matrix (64 bytes, `<= 64` bytes for `@derive(Copy)`).
+@derive(Eq, Show, Copy)
+pub struct Mat4 {
+    pub m00: f32
+    pub m01: f32
+    pub m02: f32
+    pub m03: f32
+    pub m10: f32
+    pub m11: f32
+    pub m12: f32
+    pub m13: f32
+    pub m20: f32
+    pub m21: f32
+    pub m22: f32
+    pub m23: f32
+    pub m30: f32
+    pub m31: f32
+    pub m32: f32
+    pub m33: f32
+}
+
+/// 2D screen-space projected point with depth and perspective scale factor (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct ProjectedPoint {
+    pub x: f32
+    pub y: f32
+    pub depth: f32
+    pub scale: f32
+}
+
+/// Optical lens flare ghost sprite descriptor (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct FlareGhost {
+    pub x: f32
+    pub y: f32
+    pub radius: f32
+    pub alpha: f32
+}
+
+/// Starfield warp projected star coordinate (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct StarPoint {
+    pub x: f32
+    pub y: f32
+    pub size: f32
+    pub alpha: f32
+}
+
+/// Returns the 4x4 identity matrix.
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 {
+        m00: 1.0, m01: 0.0, m02: 0.0, m03: 0.0,
+        m10: 0.0, m11: 1.0, m12: 0.0, m13: 0.0,
+        m20: 0.0, m21: 0.0, m22: 1.0, m23: 0.0,
+        m30: 0.0, m31: 0.0, m32: 0.0, m33: 1.0,
+    }
+}
+
+/// Rotation matrix around the X axis by `angle_rad`.
+pub fn Mat4.rot_x(angle_rad: f32) -> Mat4 {
+    let (s, c) = std.f32.sin_cos(angle_rad)
+    Mat4 {
+        m00: 1.0, m01: 0.0, m02: 0.0, m03: 0.0,
+        m10: 0.0, m11: c,   m12: -s,  m13: 0.0,
+        m20: 0.0, m21: s,   m22: c,   m23: 0.0,
+        m30: 0.0, m31: 0.0, m32: 0.0, m33: 1.0,
+    }
+}
+
+/// Rotation matrix around the Y axis by `angle_rad`.
+pub fn Mat4.rot_y(angle_rad: f32) -> Mat4 {
+    let (s, c) = std.f32.sin_cos(angle_rad)
+    Mat4 {
+        m00: c,   m01: 0.0, m02: s,   m03: 0.0,
+        m10: 0.0, m11: 1.0, m12: 0.0, m13: 0.0,
+        m20: -s,  m21: 0.0, m22: c,   m23: 0.0,
+        m30: 0.0, m31: 0.0, m32: 0.0, m33: 1.0,
+    }
+}
+
+/// Rotation matrix around the Z axis by `angle_rad`.
+pub fn Mat4.rot_z(angle_rad: f32) -> Mat4 {
+    let (s, c) = std.f32.sin_cos(angle_rad)
+    Mat4 {
+        m00: c,   m01: -s,  m02: 0.0, m03: 0.0,
+        m10: s,   m11: c,   m12: 0.0, m13: 0.0,
+        m20: 0.0, m21: 0.0, m22: 1.0, m23: 0.0,
+        m30: 0.0, m31: 0.0, m32: 0.0, m33: 1.0,
+    }
+}
+
+/// Multiplies two 4x4 matrices (`a * b`).
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    Mat4 {
+        m00: a.m00 * b.m00 + a.m01 * b.m10 + a.m02 * b.m20 + a.m03 * b.m30,
+        m01: a.m00 * b.m01 + a.m01 * b.m11 + a.m02 * b.m21 + a.m03 * b.m31,
+        m02: a.m00 * b.m02 + a.m01 * b.m12 + a.m02 * b.m22 + a.m03 * b.m32,
+        m03: a.m00 * b.m03 + a.m01 * b.m13 + a.m02 * b.m23 + a.m03 * b.m33,
+        m10: a.m10 * b.m00 + a.m11 * b.m10 + a.m12 * b.m20 + a.m13 * b.m30,
+        m11: a.m10 * b.m01 + a.m11 * b.m11 + a.m12 * b.m21 + a.m13 * b.m31,
+        m12: a.m10 * b.m02 + a.m11 * b.m12 + a.m12 * b.m22 + a.m13 * b.m32,
+        m13: a.m10 * b.m03 + a.m11 * b.m13 + a.m12 * b.m23 + a.m13 * b.m33,
+        m20: a.m20 * b.m00 + a.m21 * b.m10 + a.m22 * b.m20 + a.m23 * b.m30,
+        m21: a.m20 * b.m01 + a.m21 * b.m11 + a.m22 * b.m21 + a.m23 * b.m31,
+        m22: a.m20 * b.m02 + a.m21 * b.m12 + a.m22 * b.m22 + a.m23 * b.m32,
+        m23: a.m20 * b.m03 + a.m21 * b.m13 + a.m22 * b.m23 + a.m23 * b.m33,
+        m30: a.m30 * b.m00 + a.m31 * b.m10 + a.m32 * b.m20 + a.m33 * b.m30,
+        m31: a.m30 * b.m01 + a.m31 * b.m11 + a.m32 * b.m21 + a.m33 * b.m31,
+        m32: a.m30 * b.m02 + a.m31 * b.m12 + a.m32 * b.m22 + a.m33 * b.m32,
+        m33: a.m30 * b.m03 + a.m31 * b.m13 + a.m32 * b.m23 + a.m33 * b.m33,
+    }
+}
+
+/// Transforms a 3D point by `m` assuming `w = 1`.
+pub fn Mat4.transform_vec3(m: Mat4, v: Vec3) -> Vec3 {
+    Vec3 {
+        x: m.m00 * v.x + m.m01 * v.y + m.m02 * v.z + m.m03
+        y: m.m10 * v.x + m.m11 * v.y + m.m12 * v.z + m.m13
+        z: m.m20 * v.x + m.m21 * v.y + m.m22 * v.z + m.m23
+    }
+}
+
+/// Projects a 3D point through a perspective camera centered at `(cx, cy)` with near-plane clamp `z >= 0.25`.
+pub fn perspective_project(v: Vec3, fov_scale: f32, cam_z: f32, cx: f32, cy: f32) -> ProjectedPoint {
+    let vx = finite_or_fx(v.x, 0.0)
+    let vy = finite_or_fx(v.y, 0.0)
+    let vz = finite_or_fx(v.z, 0.0)
+    let fov = std.f32.max(finite_or_fx(fov_scale, 200.0), 0.0)
+    let cz = finite_or_fx(cam_z, 4.0)
+    let ocx = finite_or_fx(cx, 0.0)
+    let ocy = finite_or_fx(cy, 0.0)
+    let dz = std.f32.max(cz - vz, 0.25)
+    let scale = fov / dz
+    ProjectedPoint {
+        x: ocx + vx * scale
+        y: ocy - vy * scale
+        depth: dz
+        scale
+    }
+}
+
+/// Projects a 3D point using a crisp 2:1 dimetric/isometric basis centered at `(cx, cy)`.
+pub fn iso_project(v: Vec3, scale: f32, cx: f32, cy: f32) -> ProjectedPoint {
+    let vx = finite_or_fx(v.x, 0.0)
+    let vy = finite_or_fx(v.y, 0.0)
+    let vz = finite_or_fx(v.z, 0.0)
+    let sc = finite_or_fx(scale, 1.0)
+    let ocx = finite_or_fx(cx, 0.0)
+    let ocy = finite_or_fx(cy, 0.0)
+    let sx = (vx - vz) * 0.8660254 * sc
+    let sy = ((vx + vz) * 0.5 - vy) * sc
+    ProjectedPoint {
+        x: ocx + sx
+        y: ocy + sy
+        depth: vx + vz - vy
+        scale: sc
+    }
+}
+
+/// Computes Blinn-Phong specular reflection intensity for a tilted 3D card normal.
+/// Returns `0.0` when the light lies behind the surface (`dot(n, l) <= 0.0`).
+pub fn card_tilt_specular(rx_rad: f32, ry_rad: f32, light_dir: Vec3, shininess: f32) -> f32 {
+    let rot = Mat4.mul(Mat4.rot_y(finite_or_fx(ry_rad, 0.0)), Mat4.rot_x(finite_or_fx(rx_rad, 0.0)))
+    let n = rot.transform_vec3(Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    let ldx = finite_or_fx(light_dir.x, 0.0)
+    let ldy = finite_or_fx(light_dir.y, 0.0)
+    let ldz = finite_or_fx(light_dir.z, 1.0)
+    let ll = std.f32.sqrt(ldx * ldx + ldy * ldy + ldz * ldz)
+    let lx = if ll < 0.0001 { 0.0 } else { ldx / ll }
+    let ly = if ll < 0.0001 { 0.0 } else { ldy / ll }
+    let lz = if ll < 0.0001 { 1.0 } else { ldz / ll }
+    let ndotl = n.x * lx + n.y * ly + n.z * lz
+    if ndotl <= 0.0 {
+        return 0.0
+    }
+    let hx = lx
+    let hy = ly
+    let hz = lz + 1.0
+    let hl = std.f32.sqrt(hx * hx + hy * hy + hz * hz)
+    let dot = std.f32.max((n.x * hx + n.y * hy + n.z * hz) / std.f32.max(hl, 0.0001), 0.0)
+    clamp01(std.f32.pow(dot, std.f32.max(finite_or_fx(shininess, 8.0), 1.0)))
+}
+
+/// Radial god-ray volumetric march sample centered at `(light_x, light_y)`.
+pub fn god_ray_sample(u: f32, v: f32, light_x: f32, light_y: f32, density: f32, decay: f32) -> f32 {
+    let steps: u32 = 12u32
+    let d = clamp01(density)
+    let dec = clamp01(decay)
+    let dx = (light_x - u) * (d / steps.to_f32())
+    let dy = (light_y - v) * (d / steps.to_f32())
+    let sx = u
+    let sy = v
+    let weight: f32 = 1.0
+    let accum: f32 = 0.0
+    for _ in 0..steps {
+        sx += dx
+        sy += dy
+        let occ = noise_fbm_2d(sx * 5.0, sy * 5.0, 77u64, 2u32)
+        let dist = std.f32.sqrt((sx - light_x) * (sx - light_x) + (sy - light_y) * (sy - light_y))
+        let glow = clamp01(1.0 - dist * 1.45)
+        accum += glow * occ * weight
+        weight *= dec
+    }
+    clamp01(accum * 0.22)
+}
+
+/// Computes 5 optical lens-flare ghost sprites aligned across the screen center `(0.5, 0.5)`.
+pub fn lens_flare_ghosts(lx: f32, ly: f32) -> Vec<FlareGhost> {
+    let vx = 0.5 - lx
+    let vy = 0.5 - ly
+    let scales: [f32; 5] = [-0.5, 0.4, 0.9, 1.45, 2.0]
+    let radii: [f32; 5] = [0.055, 0.032, 0.075, 0.044, 0.11]
+    let alphas: [f32; 5] = [0.28, 0.36, 0.22, 0.30, 0.16]
+    let out: Vec<FlareGhost> = []
+    for i in 0..5u64 {
+        let s = scales[i]
+        out.push(FlareGhost {
+            x: 0.5 + vx * s
+            y: 0.5 + vy * s
+            radius: radii[i]
+            alpha: alphas[i]
+        })
+    }
+    out
+}
+
+/// Projects star `idx` in a continuous 3D warp starfield normalized into `[0.0, 1.0]`.
+pub fn starfield_project(idx: u32, t_sec: f32, seed: u64, speed: f32) -> StarPoint {
+    let sx = hash2_f32(seed, idx.to_i64(), 1i64) * 2.0 - 1.0
+    let sy = hash2_f32(seed, idx.to_i64(), 2i64) * 2.0 - 1.0
+    let z0 = hash2_f32(seed, idx.to_i64(), 3i64)
+    let t = std.f32.max(finite_or_fx(t_sec, 0.0), 0.0)
+    let sp = std.f32.max(finite_or_fx(speed, 0.01), 0.01)
+    let z = std.f32.rem_euclid(z0 - t * sp, 1.0)
+    let depth = std.f32.max(z, 0.08)
+    StarPoint {
+        x: 0.5 + (sx / depth) * 0.28
+        y: 0.5 + (sy / depth) * 0.28
+        size: 0.8 + (1.0 - depth) * 3.0
+        alpha: clamp01(1.0 - depth)
+    }
+}
+
+/// Neon tube luminance multiplier. When `safe_mode` is true, modulation is strictly capped `<= 3 Hz`
+/// with a gentle floor of `0.72` to prevent photosensitive strobing.
+pub fn neon_flicker(t_sec: f32, seed: u64, safe_mode: bool) -> f32 {
+    let t = std.f32.clamp(finite_or_fx(t_sec, 0.0), 0.0, 1_000_000_000.0)
+    if safe_mode {
+        let phase = hash2_f32(seed, 5i64, 9i64) * std.f32.TAU
+        let slow = 0.5 + 0.5 * std.f32.cos(std.f32.TAU * 1.8 * t + phase)
+        return 0.72 + slow * 0.28
+    }
+    let tick = std.f32.floor(t * 16.0).to_i64()
+    let r = hash2_f32(seed, tick, 11i64)
+    if r < 0.09 {
+        0.22
+    } else if r < 0.18 {
+        0.62
+    } else {
+        0.92 + 0.08 * std.f32.sin(t * 5.0)
+    }
+}
+
+/// Classic four-sine interference plasma field normalized into `[0.0, 1.0]`.
+pub fn plasma_sample(u: f32, v: f32, t_sec: f32) -> f32 {
+    let x = (finite_or_fx(u, 0.5) - 0.5) * 6.0
+    let y = (finite_or_fx(v, 0.5) - 0.5) * 6.0
+    let t = finite_or_fx(t_sec, 0.0)
+    let w1 = std.f32.sin(x * 1.7 + t)
+    let w2 = std.f32.sin(y * 1.9 - t * 0.8)
+    let w3 = std.f32.sin((x + y) * 1.2 + t * 0.6)
+    let w4 = std.f32.sin(std.f32.sqrt(x * x + y * y + 0.25) * 2.4 - t * 1.3)
+    clamp01((w1 + w2 + w3 + w4) * 0.125 + 0.5)
+}
+
+/// Escape-time iteration count for the Julia set `z = z^2 + c` (non-finite inputs escape immediately at `0`).
+pub fn julia_iter(zx0: f32, zy0: f32, cx: f32, cy: f32, max_iter: u32) -> u32 {
+    if !zx0.is_finite() || !zy0.is_finite() || !cx.is_finite() || !cy.is_finite() {
+        return 0u32
+    }
+    let zx = zx0
+    let zy = zy0
+    for i in 0..max_iter {
+        let zx2 = zx * zx
+        let zy2 = zy * zy
+        if !(zx2 + zy2 <= 4.0) {
+            return i
+        }
+        let ny = 2.0 * zx * zy + cy
+        zx = zx2 - zy2 + cx
+        zy = ny
+    }
+    max_iter
+}
+
+/// Escape-time iteration count for the Mandelbrot set `z = z^2 + c` starting from `z = 0`.
+pub fn mandelbrot_iter(cx: f32, cy: f32, max_iter: u32) -> u32 {
+    julia_iter(0.0, 0.0, cx, cy, max_iter)
+}

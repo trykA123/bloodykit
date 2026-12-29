@@ -1,0 +1,291 @@
+/// Core deterministic seeding, quality budget tiers, effect context, and compact output cells (`caps: []`).
+namespace bui_fx
+
+/// Deterministic SplitMix64 PRNG seed state (8 bytes).
+@derive(Eq, Show, Copy)
+pub struct FxSeed {
+    pub state: u64
+}
+
+/// Relative frame-time cost class used to degrade effects smoothly under load.
+@derive(Eq, Show, Copy)
+pub enum CostClass {
+    Tiny
+    Light
+    Medium
+    Heavy
+}
+
+/// Target rendering resolution/density tier selected by frame-budget negotiation.
+@derive(Eq, Show, Copy)
+pub enum QualityTier {
+    Full
+    HalfRes
+    LowDensity
+    StaticFrame
+}
+
+/// Per-frame immutable evaluation context (40 bytes, `<= 64` bytes for `@derive(Copy)`).
+@derive(Eq, Show, Copy)
+pub struct EffectContext {
+    pub seed: u64
+    pub t_sec: f32
+    pub dt_sec: f32
+    pub width: u32
+    pub height: u32
+    pub pointer_x: f32
+    pub pointer_y: f32
+    pub tier: QualityTier
+    pub reduced_motion: bool
+    pub hidden: bool
+    pub battery_saver: bool
+    pub pointer_down: bool
+}
+
+/// Compact 8-bit RGBA color output cell (4 bytes).
+@derive(Eq, Show, Copy)
+pub struct Rgba8 {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+/// Compact terminal / matrix character cell output (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct CharCell {
+    pub codepoint: u32
+    pub fg: Rgba8
+    pub bg: Rgba8
+    pub intensity: u8
+    pub flags: u8
+}
+
+/// Bitflag on `CharCell.flags` marking a bright leading Matrix rain glyph.
+pub const CELL_FLAG_HEAD: u8 = 1u8
+/// Bitflag on `CharCell.flags` marking a crisp active transition edge.
+pub const CELL_FLAG_EDGE: u8 = 2u8
+
+priv fn finite_or_fx(x: f32, fallback: f32) -> f32 {
+    if x.is_nan() || !x.is_finite() {
+        fallback
+    } else {
+        x
+    }
+}
+
+@overflow(wrap)
+priv fn add_i64_wrap(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+/// Clamps `x` into `[0.0, 1.0]`, mapping NaN safely to `0.0`.
+pub fn clamp01(x: f32) -> f32 {
+    if x.is_nan() || x <= 0.0 {
+        0.0
+    } else if x >= 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+/// Smooth Hermite interpolation between `edge0` and `edge1`.
+pub fn smooth01(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let span = edge1 - edge0
+    if span.abs() < 0.000001 {
+        return if x >= edge1 { 1.0 } else { 0.0 }
+    }
+    let t = clamp01((x - edge0) / span)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Converts a unit float `[0.0, 1.0]` to an 8-bit channel `[0, 255]`.
+pub fn unit_to_u8(x: f32) -> u8 {
+    std.f32.round(clamp01(x) * 255.0).to_u8()
+}
+
+/// Wraps an integer `i` into `[0, m - 1]` using Euclidean modulo.
+pub fn wrap_u32(i: i64, m: u32) -> u32 {
+    if m == 0u32 {
+        return 0u32
+    }
+    let mi = m.to_i64()
+    let r = i % mi
+    if r < 0i64 {
+        (r + mi).to_u32()
+    } else {
+        r.to_u32()
+    }
+}
+
+/// SplitMix64 mixing function using explicit wrapping arithmetic.
+@overflow(wrap)
+pub fn splitmix64(x: u64) -> u64 {
+    let z = x + 0x9e37_79b9_7f4a_7c15u64
+    let z1 = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z2 ^ (z2 >> 31u64)
+}
+
+/// Creates a deterministic `FxSeed` from a 64-bit seed value.
+pub fn FxSeed.new(seed: u64) -> FxSeed {
+    FxSeed { state: seed }
+}
+
+/// Advances the SplitMix64 generator and returns the next 64-bit pseudorandom word.
+@overflow(wrap)
+pub fn FxSeed.next_u64(mut s: FxSeed) -> u64 {
+    s.state = s.state + 0x9e37_79b9_7f4a_7c15u64
+    let z1 = (s.state ^ (s.state >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z2 ^ (z2 >> 31u64)
+}
+
+/// Returns the next deterministic float in `[0.0, 1.0)`.
+pub fn FxSeed.next_f32(mut s: FxSeed) -> f32 {
+    let bits = s.next_u64() >> 40u64
+    bits.to_f32() / 16_777_216.0
+}
+
+/// Derives an independent child `FxSeed` mixed with `salt`.
+pub fn FxSeed.split(s: FxSeed, salt: u64) -> FxSeed {
+    FxSeed { state: splitmix64(s.state ^ splitmix64(salt)) }
+}
+
+/// Deterministic stateless 2D coordinate hash in `u64`.
+@overflow(wrap)
+pub fn hash2_u64(seed: u64, x: i64, y: i64) -> u64 {
+    let ux = x.cast_unsigned()
+    let uy = y.cast_unsigned()
+    let h = splitmix64(seed ^ (ux * 0x9e37_79b9_7f4a_7c15u64))
+    splitmix64(h ^ (uy * 0xbf58_476d_1ce4_e5b9u64))
+}
+
+/// Deterministic stateless 2D coordinate hash normalized to `[0.0, 1.0)`.
+pub fn hash2_f32(seed: u64, x: i64, y: i64) -> f32 {
+    (hash2_u64(seed, x, y) >> 40u64).to_f32() / 16_777_216.0
+}
+
+/// Constructs a default resting `EffectContext` (motion allowed, `Full` tier, `t = 0.0`).
+pub fn EffectContext.new(seed: u64, width: u32, height: u32, t_sec: f32) -> EffectContext {
+    EffectContext {
+        seed
+        t_sec
+        dt_sec: 1.0 / 60.0
+        width
+        height
+        pointer_x: 0.5
+        pointer_y: 0.5
+        tier: .Full
+        reduced_motion: false
+        hidden: false
+        battery_saver: false
+        pointer_down: false
+    }
+}
+
+/// Returns true only when continuous/transient motion is permitted.
+pub fn EffectContext.is_motion_allowed(ctx: EffectContext) -> bool {
+    !(ctx.reduced_motion || ctx.hidden || ctx.battery_saver)
+}
+
+/// Returns effective animation time, pinned strictly to `0.0` when motion is suppressed.
+pub fn EffectContext.effective_time(ctx: EffectContext) -> f32 {
+    if ctx.is_motion_allowed() { ctx.t_sec } else { 0.0 }
+}
+
+/// Returns effective step delta, pinned strictly to `0.0` when motion is suppressed.
+pub fn EffectContext.effective_dt(ctx: EffectContext) -> f32 {
+    if ctx.is_motion_allowed() { ctx.dt_sec } else { 0.0 }
+}
+
+/// Returns the effective `QualityTier` after enforcing reduced-motion, hidden, and battery policies.
+pub fn EffectContext.effective_tier(ctx: EffectContext) -> QualityTier {
+    if ctx.hidden || ctx.reduced_motion {
+        return .StaticFrame
+    }
+    if ctx.battery_saver {
+        return match ctx.tier {
+            .Full => .LowDensity
+            .HalfRes => .LowDensity
+            .LowDensity => .LowDensity
+            .StaticFrame => .StaticFrame
+        }
+    }
+    ctx.tier
+}
+
+/// Numeric rank for monotonic quality-tier comparisons (`0 = Full`, `3 = StaticFrame`).
+pub fn QualityTier.rank(tier: QualityTier) -> u8 {
+    match tier {
+        .Full => 0u8
+        .HalfRes => 1u8
+        .LowDensity => 2u8
+        .StaticFrame => 3u8
+    }
+}
+
+/// Selects the highest sustainable `QualityTier` for `cost` given measured `frame_ms` and `target_ms`.
+pub fn budget_tier(cost: CostClass, frame_ms: f32, target_ms: f32) -> QualityTier {
+    if !target_ms.is_finite() || target_ms <= 0.0 || frame_ms.is_nan() {
+        return .StaticFrame
+    }
+    let ratio = if frame_ms <= 0.0 { 0.0 } else { frame_ms / target_ms }
+    let (t_full, t_half, t_low): (f32, f32, f32) = match cost {
+        .Tiny => (1.15, 1.50, 2.00)
+        .Light => (0.95, 1.25, 1.65)
+        .Medium => (0.75, 1.00, 1.35)
+        .Heavy => (0.55, 0.80, 1.10)
+    }
+    if ratio <= t_full {
+        .Full
+    } else if ratio <= t_half {
+        .HalfRes
+    } else if ratio <= t_low {
+        .LowDensity
+    } else {
+        .StaticFrame
+    }
+}
+
+/// Constructs an `Rgba8` color value.
+pub fn Rgba8.new(r: u8, g: u8, b: u8, a: u8) -> Rgba8 {
+    Rgba8 { r, g, b, a }
+}
+
+/// Constructs an opaque `Rgba8` from a packed 24-bit `0xRRGGBB` literal.
+pub fn Rgba8.from_hex(hex: u32) -> Rgba8 {
+    Rgba8 {
+        r: ((hex >> 16u32) & 0xffu32).to_u8()
+        g: ((hex >> 8u32) & 0xffu32).to_u8()
+        b: (hex & 0xffu32).to_u8()
+        a: 255u8
+    }
+}
+
+/// Linearly blends two `Rgba8` colors at `t` clamped to `[0.0, 1.0]`.
+pub fn Rgba8.lerp(a: Rgba8, b: Rgba8, t: f32) -> Rgba8 {
+    let u = clamp01(t)
+    let r = std.f32.lerp(a.r.to_f32(), b.r.to_f32(), u)
+    let g = std.f32.lerp(a.g.to_f32(), b.g.to_f32(), u)
+    let bl = std.f32.lerp(a.b.to_f32(), b.b.to_f32(), u)
+    let al = std.f32.lerp(a.a.to_f32(), b.a.to_f32(), u)
+    Rgba8 {
+        r: std.f32.round(r).to_u8()
+        g: std.f32.round(g).to_u8()
+        b: std.f32.round(bl).to_u8()
+        a: std.f32.round(al).to_u8()
+    }
+}
+
+/// Returns a blank space `CharCell` with transparent background.
+pub fn CharCell.space() -> CharCell {
+    CharCell {
+        codepoint: 32u32
+        fg: Rgba8.new(240u8, 240u8, 241u8, 255u8)
+        bg: Rgba8.new(0u8, 0u8, 0u8, 0u8)
+        intensity: 0u8
+        flags: 0u8
+    }
+}

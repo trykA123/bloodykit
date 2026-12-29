@@ -1,0 +1,155 @@
+/// Declarative WGSL/Slang GPU shader pass descriptors gated by `i_active: u32` for 0 idle GPU cost (`caps: []`).
+namespace bui_fx
+
+/// Supported declarative FX shader pass categories.
+@derive(Eq, Show, Copy)
+pub enum PassKind {
+    OrderedDither
+    CrtComposite
+    GlitchSlice
+    LivingLightMesh
+    Aurora
+    SpecularRim
+    Bloom
+    WaterCaustics
+    ReactionDiffusion
+}
+
+/// Compact uniform buffer matching WGSL/Slang layout (`<= 64` bytes, `@derive(Copy)`).
+/// `i_active == 0u32` guarantees zero idle GPU dispatch under rest, hidden, or reduced motion.
+@derive(Eq, Show, Copy)
+pub struct FxUniforms {
+    pub i_active: u32
+    pub i_seed: u32
+    pub i_time: f32
+    pub i_res_x: f32
+    pub i_res_y: f32
+    pub i_param0: f32
+    pub i_param1: f32
+    pub i_param2: f32
+    pub i_param3: f32
+    pub i_color0: Rgba8
+    pub i_color1: Rgba8
+    pub i_tier: QualityTier
+}
+
+/// Complete declarative shader pass descriptor (`> 64` bytes via metadata strings; borrows by default).
+@derive(Eq, Show)
+pub struct ShaderPassDesc {
+    pub kind: PassKind
+    pub name: str
+    pub wgsl_entry: str
+    pub slang_entry: str
+    pub cost: CostClass
+    pub max_fps: u32
+    pub requires_backdrop_copy: bool
+    pub uniforms: FxUniforms
+}
+
+/// Returns all 9 declarative shader pass kinds in canonical gallery order.
+pub fn all_pass_kinds() -> Vec<PassKind> {
+    [
+        .OrderedDither,
+        .CrtComposite,
+        .GlitchSlice,
+        .LivingLightMesh,
+        .Aurora,
+        .SpecularRim,
+        .Bloom,
+        .WaterCaustics,
+        .ReactionDiffusion,
+    ]
+}
+
+/// Returns the canonical human-readable name for a `PassKind`.
+pub fn PassKind.label(kind: PassKind) -> str {
+    match kind {
+        .OrderedDither => "ordered_dither"
+        .CrtComposite => "crt_composite"
+        .GlitchSlice => "glitch_slice"
+        .LivingLightMesh => "living_light_mesh"
+        .Aurora => "aurora"
+        .SpecularRim => "specular_rim"
+        .Bloom => "bloom"
+        .WaterCaustics => "water_caustics"
+        .ReactionDiffusion => "reaction_diffusion"
+    }
+}
+
+/// Returns the relative frame-time cost class for a `PassKind`.
+pub fn PassKind.cost_class(kind: PassKind) -> CostClass {
+    match kind {
+        .OrderedDither => .Tiny
+        .SpecularRim => .Tiny
+        .GlitchSlice => .Light
+        .CrtComposite => .Light
+        .Bloom => .Medium
+        .LivingLightMesh => .Medium
+        .Aurora => .Medium
+        .WaterCaustics => .Heavy
+        .ReactionDiffusion => .Heavy
+    }
+}
+
+/// Builds a declarative `ShaderPassDesc` gated by `ctx.is_motion_allowed()` and `ctx.effective_tier()`.
+pub fn ShaderPassDesc.build(
+    kind: PassKind,
+    ctx: EffectContext,
+    param0: f32,
+    param1: f32,
+    param2: f32,
+    param3: f32,
+    color0: Rgba8,
+    color1: Rgba8
+) -> ShaderPassDesc {
+    let tier = ctx.effective_tier()
+    let active = if ctx.is_motion_allowed() && !(tier is .StaticFrame) { 1u32 } else { 0u32 }
+    let max_fps = match kind {
+        .LivingLightMesh => 30u32
+        .Aurora => 30u32
+        .WaterCaustics => 30u32
+        _ => 60u32
+    }
+    let needs_copy = match kind {
+        .CrtComposite => true
+        .GlitchSlice => true
+        .Bloom => true
+        _ => false
+    }
+    let name = kind.label()
+    let wgsl = "fs_$name"
+    let slang = "main_$name"
+    ShaderPassDesc {
+        kind
+        name
+        wgsl_entry: wgsl
+        slang_entry: slang
+        cost: kind.cost_class()
+        max_fps
+        requires_backdrop_copy: needs_copy
+        uniforms: FxUniforms {
+            i_active: active
+            i_seed: (ctx.seed & 0xffff_ffffu64).to_u32()
+            i_time: ctx.effective_time()
+            i_res_x: ctx.width.to_f32()
+            i_res_y: ctx.height.to_f32()
+            i_param0: param0
+            i_param1: param1
+            i_param2: param2
+            i_param3: param3
+            i_color0: color0
+            i_color1: color1
+            i_tier: tier
+        }
+    }
+}
+
+/// Returns true iff the GPU pass should be dispatched on the current frame (`i_active != 0`).
+pub fn ShaderPassDesc.should_dispatch(desc: ShaderPassDesc) -> bool {
+    desc.uniforms.i_active != 0u32
+}
+
+/// Emits the WGSL uniform struct header snippet matching `FxUniforms` with `iActive: u32` idle gating.
+pub fn wgsl_uniform_header() -> str {
+    "struct FxUniforms {\n  iActive: u32,\n  iSeed: u32,\n  iTime: f32,\n  iTier: u32,\n  iRes: vec2<f32>,\n  iParams: vec4<f32>,\n  iColor0: vec4<f32>,\n  iColor1: vec4<f32>,\n}"
+}

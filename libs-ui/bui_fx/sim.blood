@@ -1,0 +1,402 @@
+/// Pure deterministic simulation kernels: Game of Life, Gray-Scott reaction-diffusion,
+/// 2D Voronoi, Lissajous curve, damped error shake, checkmark stroke-dash, and Verlet 1D rope (`caps: []`).
+namespace bui_fx
+
+/// Deterministic Conway Game of Life grid (`> 64` bytes via `Vec`, borrows by default).
+@derive(Eq, Show)
+pub struct LifeGrid {
+    pub width: u32
+    pub height: u32
+    pub cells: Vec<u8>
+}
+
+/// Gray-Scott reaction-diffusion coefficients (20 bytes).
+@derive(Eq, Show, Copy)
+pub struct GrayScottParams {
+    pub du: f32
+    pub dv: f32
+    pub feed: f32
+    pub kill: f32
+    pub dt: f32
+}
+
+/// Deterministic Gray-Scott reaction-diffusion double-channel field (`> 64` bytes via `Vec`).
+@derive(Eq, Show)
+pub struct GrayScottGrid {
+    pub width: u32
+    pub height: u32
+    pub u: Vec<f32>
+    pub v: Vec<f32>
+}
+
+/// Cellular 2D Voronoi distance sample (16 bytes).
+@derive(Eq, Show, Copy)
+pub struct VoronoiSample {
+    pub f1: f32
+    pub f2: f32
+    pub edge: f32
+    pub cell_id: u32
+}
+
+/// SVG/vector stroke-dash animation parameters (8 bytes).
+@derive(Eq, Show, Copy)
+pub struct StrokeDashState {
+    pub dash_length: f32
+    pub dash_offset: f32
+}
+
+/// Single Verlet 1D/2D rope particle node (20 bytes).
+@derive(Eq, Show, Copy)
+pub struct VerletNode {
+    pub x: f32
+    pub y: f32
+    pub old_x: f32
+    pub old_y: f32
+    pub pinned: bool
+}
+
+/// Allocates an empty Game of Life grid.
+pub fn LifeGrid.new(width: u32, height: u32) -> LifeGrid {
+    let total = width.to_u64() * height.to_u64()
+    LifeGrid {
+        width
+        height
+        cells: Vec.filled<u8>(total, 0u8)
+    }
+}
+
+/// Reads whether cell `(x, y)` is alive (`false` when out of bounds).
+pub fn LifeGrid.get(g: LifeGrid, x: i64, y: i64, wrap: bool) -> bool {
+    if g.width == 0u32 || g.height == 0u32 {
+        return false
+    }
+    let ux = if wrap {
+        wrap_u32(x, g.width)
+    } else if x < 0i64 || x >= g.width.to_i64() {
+        return false
+    } else {
+        x.to_u32()
+    }
+    let uy = if wrap {
+        wrap_u32(y, g.height)
+    } else if y < 0i64 || y >= g.height.to_i64() {
+        return false
+    } else {
+        y.to_u32()
+    }
+    let idx = uy.to_u64() * g.width.to_u64() + ux.to_u64()
+    g.cells[idx] != 0u8
+}
+
+/// Sets cell `(x, y)` alive or dead (ignored when out of bounds).
+pub fn LifeGrid.set(mut g: LifeGrid, x: u32, y: u32, alive: bool) {
+    if x >= g.width || y >= g.height {
+        return
+    }
+    let idx = y.to_u64() * g.width.to_u64() + x.to_u64()
+    g.cells[idx] = if alive { 1u8 } else { 0u8 }
+}
+
+/// Returns total count of living cells in `g`.
+pub fn LifeGrid.alive_count(g: LifeGrid) -> u64 {
+    let count: u64 = 0u64
+    for c in g.cells {
+        if c != 0u8 {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Advances Game of Life by exactly one generation (B3/S23).
+pub fn LifeGrid.step(g: LifeGrid, wrap: bool) -> LifeGrid {
+    let next = LifeGrid.new(g.width, g.height)
+    let w = g.width.to_i64()
+    let h = g.height.to_i64()
+    for y in 0..h {
+        for x in 0..w {
+            let neighbors: u32 = 0u32
+            for dy in 0..3 {
+                let dyi = dy.to_i64() - 1i64
+                for dx in 0..3 {
+                    let dxi = dx.to_i64() - 1i64
+                    if dxi == 0i64 && dyi == 0i64 {
+                        continue
+                    }
+                    if g.get(x + dxi, y + dyi, wrap) {
+                        neighbors += 1u32
+                    }
+                }
+            }
+            let alive = g.get(x, y, wrap)
+            let survives = if alive {
+                neighbors == 2u32 || neighbors == 3u32
+            } else {
+                neighbors == 3u32
+            }
+            next.set(x.to_u32(), y.to_u32(), survives)
+        }
+    }
+    next
+}
+
+/// Creates a 5x5 horizontal blinker pattern centered at `(2, 2)`.
+pub fn LifeGrid.blinker() -> LifeGrid {
+    let g = LifeGrid.new(5u32, 5u32)
+    g.set(1u32, 2u32, true)
+    g.set(2u32, 2u32, true)
+    g.set(3u32, 2u32, true)
+    g
+}
+
+/// Creates a glider placed near `(1, 1)` on a `width x height` grid.
+pub fn LifeGrid.glider(width: u32, height: u32) -> LifeGrid {
+    let g = LifeGrid.new(width, height)
+    g.set(2u32, 1u32, true)
+    g.set(3u32, 2u32, true)
+    g.set(1u32, 3u32, true)
+    g.set(2u32, 3u32, true)
+    g.set(3u32, 3u32, true)
+    g
+}
+
+/// Renders the Life grid as rows of `#` (alive) and `.` (dead) glyphs.
+pub fn LifeGrid.to_ascii(g: LifeGrid) -> Vec<str> {
+    let out: Vec<str> = []
+    for y in 0..g.height.to_u64() {
+        let row = ""
+        for x in 0..g.width.to_u64() {
+            let idx = y * g.width.to_u64() + x
+            let ch = if g.cells[idx] != 0u8 { "#" } else { "." }
+            row.push(ch)
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// Coral growth preset for Gray-Scott reaction-diffusion.
+pub fn GrayScottParams.coral() -> GrayScottParams {
+    GrayScottParams { du: 0.16, dv: 0.08, feed: 0.060, kill: 0.062, dt: 1.0 }
+}
+
+/// Mitosis preset for Gray-Scott reaction-diffusion.
+pub fn GrayScottParams.mitosis() -> GrayScottParams {
+    GrayScottParams { du: 0.16, dv: 0.08, feed: 0.0367, kill: 0.0649, dt: 1.0 }
+}
+
+/// Allocates a uniform Gray-Scott grid (`u = 1.0`, `v = 0.0`).
+pub fn GrayScottGrid.new(width: u32, height: u32) -> GrayScottGrid {
+    let total = width.to_u64() * height.to_u64()
+    GrayScottGrid {
+        width
+        height
+        u: Vec.filled<f32>(total, 1.0)
+        v: Vec.filled<f32>(total, 0.0)
+    }
+}
+
+/// Seeds a centered reagent square of half-size `radius` (`u = 0.5`, `v = 0.25`).
+pub fn GrayScottGrid.seed_center(mut g: GrayScottGrid, radius: u32) {
+    if g.width == 0u32 || g.height == 0u32 {
+        return
+    }
+    let cx = g.width / 2u32
+    let cy = g.height / 2u32
+    for y in 0..g.height {
+        for x in 0..g.width {
+            let dx = if x >= cx { x - cx } else { cx - x }
+            let dy = if y >= cy { y - cy } else { cy - y }
+            if dx <= radius && dy <= radius {
+                let idx = y.to_u64() * g.width.to_u64() + x.to_u64()
+                g.u[idx] = 0.50
+                g.v[idx] = 0.25
+            }
+        }
+    }
+}
+
+/// Advances Gray-Scott reaction-diffusion by a single isotropic 9-point Laplacian step.
+pub fn GrayScottGrid.step_once(g: GrayScottGrid, p: GrayScottParams) -> GrayScottGrid {
+    let w = g.width
+    let h = g.height
+    let next = GrayScottGrid.new(w, h)
+    if w == 0u32 || h == 0u32 {
+        return next
+    }
+    let du = std.f32.max(finite_or_fx(p.du, 0.16), 0.0)
+    let dv = std.f32.max(finite_or_fx(p.dv, 0.08), 0.0)
+    let feed = std.f32.max(finite_or_fx(p.feed, 0.06), 0.0)
+    let kill = std.f32.max(finite_or_fx(p.kill, 0.062), 0.0)
+    let dt = std.f32.clamp(finite_or_fx(p.dt, 1.0), 0.0, 2.0)
+    let wu = w.to_u64()
+    for y in 0..h.to_i64() {
+        for x in 0..w.to_i64() {
+            let xm = wrap_u32(x - 1i64, w).to_u64()
+            let xc = wrap_u32(x, w).to_u64()
+            let xp = wrap_u32(x + 1i64, w).to_u64()
+            let ym = wrap_u32(y - 1i64, h).to_u64() * wu
+            let yc = wrap_u32(y, h).to_u64() * wu
+            let yp = wrap_u32(y + 1i64, h).to_u64() * wu
+            let c = yc + xc
+            let u0 = g.u[c]
+            let v0 = g.v[c]
+            let lap_u =
+                0.20 * (g.u[yc + xm] + g.u[yc + xp] + g.u[ym + xc] + g.u[yp + xc])
+                + 0.05 * (g.u[ym + xm] + g.u[ym + xp] + g.u[yp + xm] + g.u[yp + xp])
+                - u0
+            let lap_v =
+                0.20 * (g.v[yc + xm] + g.v[yc + xp] + g.v[ym + xc] + g.v[yp + xc])
+                + 0.05 * (g.v[ym + xm] + g.v[ym + xp] + g.v[yp + xm] + g.v[yp + xp])
+                - v0
+            let uvv = u0 * v0 * v0
+            let du_dt = du * lap_u - uvv + feed * (1.0 - u0)
+            let dv_dt = dv * lap_v + uvv - (feed + kill) * v0
+            next.u[c] = clamp01(u0 + du_dt * dt)
+            next.v[c] = clamp01(v0 + dv_dt * dt)
+        }
+    }
+    next
+}
+
+/// Evaluates deterministic 2D Voronoi cellular distances (`f1`, `f2`, edge distance, cell id).
+pub fn voronoi_2d(x: f32, y: f32, seed: u64, jitter: f32) -> VoronoiSample {
+    let fx = finite_or_fx(x, 0.0)
+    let fy = finite_or_fx(y, 0.0)
+    let j = clamp01(jitter)
+    let ix_f = std.f32.floor(fx)
+    let iy_f = std.f32.floor(fy)
+    let ix = ix_f.to_i64()
+    let iy = iy_f.to_i64()
+    let rx_frac = fx - ix_f
+    let ry_frac = fy - iy_f
+    let f1: f32 = 99.0
+    let f2: f32 = 99.0
+    let best_id: u32 = 0u32
+    for dy in 0..3 {
+        let dyi = dy.to_i64() - 1i64
+        for dx in 0..3 {
+            let dxi = dx.to_i64() - 1i64
+            let cx = add_i64_wrap(ix, dxi)
+            let cy = add_i64_wrap(iy, dyi)
+            let h1 = hash2_f32(seed, cx, cy)
+            let h2 = hash2_f32(splitmix64(seed ^ 53u64), cx, cy)
+            let rx = (dxi.to_f32() + 0.5 + (h1 - 0.5) * j) - rx_frac
+            let ry = (dyi.to_f32() + 0.5 + (h2 - 0.5) * j) - ry_frac
+            let d = std.f32.sqrt(rx * rx + ry * ry)
+            if d < f1 {
+                f2 = f1
+                f1 = d
+                best_id = (hash2_u64(seed ^ 101u64, cx, cy) & 0xffff_ffffu64).to_u32()
+            } else if d < f2 {
+                f2 = d
+            }
+        }
+    }
+    VoronoiSample { f1, f2, edge: std.f32.max(f2 - f1, 0.0), cell_id: best_id }
+}
+
+/// Evaluates a parametric Lissajous / spirograph coordinate at angle `t`.
+pub fn lissajous_point(t: f32, ax: f32, ay: f32, fx: f32, fy: f32, phase: f32) -> Vec2 {
+    Vec2 {
+        x: ax * std.f32.sin(fx * t + phase)
+        y: ay * std.f32.sin(fy * t)
+    }
+}
+
+/// Evaluates a critically damped horizontal error shake offset (returns exactly `0.0` at endpoints).
+pub fn error_shake_offset(progress: f32, amplitude: f32, cycles: f32) -> f32 {
+    if progress.is_nan() || progress <= 0.0 || progress >= 1.0 {
+        return 0.0
+    }
+    let decay = std.f32.exp(-5.0 * progress)
+    let wave = std.f32.sin(std.f32.TAU * cycles * progress)
+    amplitude * decay * wave
+}
+
+/// Evaluates checkmark SVG/vector stroke-dash drawing offset (`path_len -> 0.0`) with ease-out curve.
+pub fn checkmark_stroke_dash(progress: f32, path_len: f32) -> StrokeDashState {
+    let len = std.f32.max(path_len, 0.0)
+    let p = clamp01(progress)
+    let inv = 1.0 - p
+    let eased = 1.0 - inv * inv * inv
+    StrokeDashState {
+        dash_length: len
+        dash_offset: len * (1.0 - eased)
+    }
+}
+
+/// Allocates a horizontal Verlet 1D rope with the first node pinned at `(start_x, start_y)`.
+pub fn verlet_rope_new(count: u64, start_x: f32, start_y: f32, seg_len: f32) -> Vec<VerletNode> {
+    let nodes: Vec<VerletNode> = []
+    for i in 0..count {
+        let px = start_x + i.to_f32() * seg_len
+        nodes.push(VerletNode {
+            x: px
+            y: start_y
+            old_x: px
+            old_y: start_y
+            pinned: i == 0u64
+        })
+    }
+    nodes
+}
+
+/// Advances a Verlet 1D rope by `dt_sec` with `iterations` distance-constraint relaxations.
+pub fn verlet_rope_step(
+    mut nodes: Vec<VerletNode>,
+    seg_len: f32,
+    gravity_y: f32,
+    damping: f32,
+    dt_sec: f32,
+    iterations: u32
+) {
+    let n = nodes.len()
+    if n < 2u64 || dt_sec.is_nan() || dt_sec <= 0.0 {
+        return
+    }
+    let dt = std.f32.min(dt_sec, 0.05)
+    let damp = clamp01(damping)
+    let grav_y = finite_or_fx(gravity_y, 0.0)
+    let dt2 = dt * dt
+    for i in 0..n {
+        if nodes[i].pinned {
+            continue
+        }
+        let vx = (nodes[i].x - nodes[i].old_x) * damp
+        let vy = (nodes[i].y - nodes[i].old_y) * damp
+        nodes[i].old_x = nodes[i].x
+        nodes[i].old_y = nodes[i].y
+        nodes[i].x += vx
+        nodes[i].y += vy + grav_y * dt2
+    }
+    let iters = if iterations == 0u32 { 1u32 } else { iterations }
+    let target = std.f32.max(finite_or_fx(seg_len, 1.0), 0.001)
+    for _ in 0..iters {
+        for i in 0..(n - 1u64) {
+            let a = nodes[i]
+            let b = nodes[i + 1u64]
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let dist = std.f32.sqrt(dx * dx + dy * dy)
+            if dist < 0.0001 {
+                continue
+            }
+            let diff = (dist - target) / dist
+            if a.pinned && b.pinned {
+                continue
+            } else if a.pinned {
+                nodes[i + 1u64].x -= dx * diff
+                nodes[i + 1u64].y -= dy * diff
+            } else if b.pinned {
+                nodes[i].x += dx * diff
+                nodes[i].y += dy * diff
+            } else {
+                nodes[i].x += dx * diff * 0.5
+                nodes[i].y += dy * diff * 0.5
+                nodes[i + 1u64].x -= dx * diff * 0.5
+                nodes[i + 1u64].y -= dy * diff * 0.5
+            }
+        }
+    }
+}

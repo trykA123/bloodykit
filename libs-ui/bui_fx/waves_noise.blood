@@ -1,0 +1,121 @@
+/// Procedural 2D value noise, fbm, domain-warped aurora mesh, curl flow, ripples,
+/// water caustics, and DAG edge traveling beam intensity (`caps: []`).
+namespace bui_fx
+
+/// Compact 2D floating-point vector or coordinate (8 bytes).
+@derive(Eq, Show, Copy)
+pub struct Vec2 {
+    pub x: f32
+    pub y: f32
+}
+
+/// Deterministic 2D value noise in `[0.0, 1.0]` with C2-smooth Perlin quintic fade (`6t^5 - 15t^4 + 10t^3`).
+pub fn noise_value_2d(x: f32, y: f32, seed: u64) -> f32 {
+    let fx_in = finite_or_fx(x, 0.0)
+    let fy_in = finite_or_fx(y, 0.0)
+    let ix = std.f32.floor(fx_in)
+    let iy = std.f32.floor(fy_in)
+    let fx = clamp01(fx_in - ix)
+    let fy = clamp01(fy_in - iy)
+    let sx = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0)
+    let sy = fy * fy * fy * (fy * (fy * 6.0 - 15.0) + 10.0)
+    let xi = ix.to_i64()
+    let yi = iy.to_i64()
+    let xi1 = add_i64_wrap(xi, 1i64)
+    let yi1 = add_i64_wrap(yi, 1i64)
+    let n00 = hash2_f32(seed, xi, yi)
+    let n10 = hash2_f32(seed, xi1, yi)
+    let n01 = hash2_f32(seed, xi, yi1)
+    let n11 = hash2_f32(seed, xi1, yi1)
+    let nx0 = std.f32.lerp(n00, n10, sx)
+    let nx1 = std.f32.lerp(n01, n11, sx)
+    clamp01(std.f32.lerp(nx0, nx1, sy))
+}
+
+/// Multi-octave fractal Brownian motion normalized into `[0.0, 1.0]` (`octaves` clamped to `1..=8`).
+@overflow(wrap)
+pub fn noise_fbm_2d(x: f32, y: f32, seed: u64, octaves: u32) -> f32 {
+    let n = if octaves == 0u32 {
+        1u32
+    } else if octaves > 8u32 {
+        8u32
+    } else {
+        octaves
+    }
+    let fx = finite_or_fx(x, 0.0)
+    let fy = finite_or_fx(y, 0.0)
+    let sum: f32 = 0.0
+    let norm: f32 = 0.0
+    let amp: f32 = 0.5
+    let freq: f32 = 1.0
+    for i in 0..n {
+        let s = splitmix64(seed ^ (i.to_u64() * 0x517c_c1b7_2722_0a95u64))
+        sum += amp * noise_value_2d(fx * freq, fy * freq, s)
+        norm += amp
+        freq *= 2.0
+        amp *= 0.5
+    }
+    if norm <= 0.0 { 0.0 } else { clamp01(sum / norm) }
+}
+
+/// Domain-warped fbm field in `[0.0, 1.0]` suitable for living-light aurora and mesh surfaces.
+pub fn domain_warp_fbm(x: f32, y: f32, t_sec: f32, seed: u64) -> f32 {
+    let fx = finite_or_fx(x, 0.0)
+    let fy = finite_or_fx(y, 0.0)
+    let t = finite_or_fx(t_sec, 0.0)
+    let drift_x = t * 0.14
+    let drift_y = t * 0.09
+    let wx = noise_fbm_2d(fx + drift_x, fy - drift_y, seed, 3u32)
+    let wy = noise_fbm_2d(fx + 5.2 - drift_y, fy + 1.3 + drift_x, splitmix64(seed ^ 17u64), 3u32)
+    let qx = fx + (wx - 0.5) * 1.45
+    let qy = fy + (wy - 0.5) * 1.45
+    noise_fbm_2d(qx + drift_x * 0.5, qy + drift_y * 0.5, splitmix64(seed ^ 31u64), 4u32)
+}
+
+/// Divergence-free 2D curl vector `(dN/dy, -dN/dx)` via central finite differences.
+pub fn curl_2d(x: f32, y: f32, seed: u64, eps: f32) -> Vec2 {
+    let fx = finite_or_fx(x, 0.0)
+    let fy = finite_or_fx(y, 0.0)
+    let e = if !eps.is_finite() || eps < 0.001 { 0.02 } else { eps }
+    let inv = 1.0 / (2.0 * e)
+    let dx = (noise_fbm_2d(fx + e, fy, seed, 3u32) - noise_fbm_2d(fx - e, fy, seed, 3u32)) * inv
+    let dy = (noise_fbm_2d(fx, fy + e, seed, 3u32) - noise_fbm_2d(fx, fy - e, seed, 3u32)) * inv
+    Vec2 { x: dy, y: -dx }
+}
+
+/// Radial damped ripple wave centered at `(cx, cy)` returning signed amplitude in `[-1.0, 1.0]`.
+pub fn ripple_wave(x: f32, y: f32, cx: f32, cy: f32, t_sec: f32, freq: f32, speed: f32, decay: f32) -> f32 {
+    let dx = finite_or_fx(x, 0.0) - finite_or_fx(cx, 0.0)
+    let dy = finite_or_fx(y, 0.0) - finite_or_fx(cy, 0.0)
+    let dist = finite_or_fx(std.f32.hypot(dx, dy), 0.0)
+    let wave = std.f32.sin(dist * finite_or_fx(freq, 0.0) - finite_or_fx(t_sec, 0.0) * finite_or_fx(speed, 0.0))
+    let atten = std.f32.exp(-std.f32.max(finite_or_fx(decay, 0.0), 0.0) * dist)
+    std.f32.clamp(finite_or_fx(wave * atten, 0.0), -1.0, 1.0)
+}
+
+/// Layered optical water caustics ridge sample normalized into `[0.0, 1.0]`.
+pub fn caustics_sample(u: f32, v: f32, t_sec: f32, seed: u64) -> f32 {
+    let t = finite_or_fx(t_sec, 0.0)
+    let sx = finite_or_fx(u, 0.0) * 4.0
+    let sy = finite_or_fx(v, 0.0) * 4.0
+    let n1 = noise_fbm_2d(sx + t * 0.25, sy - t * 0.18, seed, 3u32)
+    let n2 = noise_fbm_2d(sx * 1.15 - t * 0.21 + 2.4, sy * 1.15 + t * 0.27 - 1.7, splitmix64(seed ^ 91u64), 3u32)
+    let r1 = 1.0 - (n1 * 2.0 - 1.0).abs()
+    let r2 = 1.0 - (n2 * 2.0 - 1.0).abs()
+    let combined = r1 * r1 * 0.55 + r2 * r2 * 0.55
+    clamp01(std.f32.pow(clamp01(combined), 2.2))
+}
+
+/// Gaussian traveling light beam along a normalized DAG edge parameter `s` in `[0.0, 1.0]`,
+/// centered at `u` with half-width `width`. Returns `0.0` outside `[u - 3*width, u + 3*width]`.
+pub fn beam_along_path(s: f32, u: f32, width: f32) -> f32 {
+    let fs = finite_or_fx(s, 0.0)
+    let fu = finite_or_fx(u, 0.0)
+    let w = if !width.is_finite() || width <= 0.001 { 0.06 } else { width }
+    let d = (fs - fu).abs()
+    if d >= w * 3.0 {
+        return 0.0
+    }
+    let ratio = d / w
+    clamp01(std.f32.exp(-0.5 * ratio * ratio))
+}

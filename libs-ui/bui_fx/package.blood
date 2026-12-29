@@ -1,0 +1,7 @@
+/// bui_fx: pure deterministic visual FX, dithering, waves/noise, text FX, simulation kernels, and declarative GPU pass descriptors.
+Package {
+    name: "bui_fx"
+    src: "."
+    caps: []
+    test_caps: []
+}
