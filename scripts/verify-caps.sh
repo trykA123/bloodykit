@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-# Capability confinement, FFI hygiene, and .Git-publishability verifier for bloodykit (11/11 libs).
+# Capability confinement, FFI hygiene, and .Git-publishability verifier for bloodykit (16/16 libs).
 # 1. Structurally parses every libs/*/package.blood and libs-ui/*/package.blood:
-#    - verifies exact expected manifest count (11/11) and exact top-level caps: [...]
+#    - verifies exact expected manifest count (16/16) and exact top-level caps: [...]
 #    - verifies every production Dep declares explicit caps: [...] within its target ceiling
 #    - enforces 0 .Net, 0 .Process, 0 .Clock, 0 ffi: blocks, 0 allow_ffi: true, 0 relative ../ .Path deps
 # 2. Verifies zero std.sys.Host, zero btest in production code, and zero ambient OS probes
@@ -146,8 +146,12 @@ function blocksOf(inner: string, head: string): string[] {
 const EXACT_CAPS: Record<string, string[]> = {
   bcore: [],
   bjson: [],
+  bcrypto: [],
+  bstats: [],
   bsched: [],
   blex: [],
+  bmotion: [],
+  bnet: [],
   btest: [],
   bui_tokens: [],
   bui_motion: [],
@@ -155,6 +159,7 @@ const EXACT_CAPS: Record<string, string[]> = {
   bseed: ["Random"],
   bwalk: ["Fs"],
   bio: ["Fs", "Stdio"],
+  basync: ["Fs", "Scheduler"],
 };
 
 const errors: string[] = [];

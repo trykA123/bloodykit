@@ -7,13 +7,13 @@
 </picture>
 
 **Capability-confined pure-Blood libraries for CLIs, systems & UI.**<br>
-11 zero-FFI libraries (8 backend packages + 3 zero-GPU UI/motion/FX packages) and tracked `0.0.26` polyfills written in **100% pure [Blood](https://blood-lang.org)** (`v0.2.0`).
+16 zero-FFI libraries (13 backend packages + 3 zero-GPU UI/motion/FX packages) and tracked `0.0.26` polyfills written in **100% pure [Blood](https://blood-lang.org)** (`v0.3.0`).
 
 <p>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square"></a>
   <a href="https://blood-lang.org"><img alt="Blood v0.0.26" src="https://img.shields.io/badge/blood-v0.0.26-dc2626?style=flat-square"></a>
   <img alt="100% pure Blood" src="https://img.shields.io/badge/100%25-pure_Blood-dc2626?style=flat-square">
-  <img alt="11 packages" src="https://img.shields.io/badge/packages-11-18181b?style=flat-square">
+  <img alt="16 packages" src="https://img.shields.io/badge/packages-16-18181b?style=flat-square">
   <img alt="0 FFI" src="https://img.shields.io/badge/FFI-0-18181b?style=flat-square">
   <img alt="0 .Net / .Process" src="https://img.shields.io/badge/caps-0_.Net_%2F_.Process-18181b?style=flat-square">
 </p>
@@ -25,7 +25,7 @@
 ---
 
 > [!NOTE]
-> Targets Blood `v0.0.26` (pre-alpha). All **11 workspace packages** (8 backend libraries under `libs/*` plus 3 zero-GPU UI, motion, and FX libraries under `libs-ui/*`) contain zero C/FFI source files or blocks, zero `.Net`, `.Process`, or `.Clock` capabilities, and zero ambient OS probes. Licensed under [MIT](LICENSE). Powers the 22 native pure-Blood CLIs in [`trykA123/busyblood`](https://github.com/trykA123/busyblood).
+> Targets Blood `v0.0.26` (pre-alpha). All **16 workspace packages** (13 backend libraries under `libs/*` plus 3 zero-GPU UI, motion, and FX libraries under `libs-ui/*`) contain zero C/FFI source files or blocks, zero `.Net`, `.Process`, or `.Clock` capabilities, and zero ambient OS probes. Licensed under [MIT](LICENSE). Powers the 22 native pure-Blood CLIs in [`trykA123/busyblood`](https://github.com/trykA123/busyblood).
 
 ## Why bloodykit?
 
@@ -37,12 +37,17 @@ Building production CLIs, static analyzers, schedulers, and UIs on pre-alpha Blo
 Blood 0.0.26 engineering pain point            bloodykit solution (100% pure Blood)
 --------------------------------------------------------------------------------------------------
 Ad-hoc CLI flags, --version & output caps      bcore       -> ArgCursor, OutputBudget, cap_utf8
-Lossy-UTF-8 bytes & uniform JSON errors        bjson       -> PrettyJson, quote_bytes_lossy, CliErrorJson
+Lossy-UTF-8 bytes, dup JSON keys & floats      bjson       -> PrettyJson, strict RFC 8259, canonical emitter
+Pre-alpha crypto & deterministic PRNGs         bcrypto     -> FIPS 180-4 SHA-256, HMAC-SHA256, ct_eq, Xoshiro256**
+Statistical gating & exact permutation tests   bstats      -> Lanczos ln_gamma, Lentz beta, Clopper-Pearson, bootstrap
 Unbounded reads, 0-byte /proc/* mmap & EPIPE   bio         -> open_ro_map_or_stream, EPIPE-safe stdout
 HashDoS-prone maps or fixed fallback seeds     bseed       -> fail-closed OS-seeded random_sip_key()
 Multi-build OOM & unparsed Linux PSI/RAM       bsched      -> integer-bp PSI/meminfo, 2D BudgetState
 Naive regex LOC & Rust #[cfg(test)] counting   blex        -> 10+ lang state-machine lexer, exact NBNC
 Symlink escape, backtracking globs & drift     bwalk       -> resolve_confined, O(n*m) fnmatch, sorted walk
+Missing Tokio-style sync & Poll reactor        basync      -> Notify, Oneshot, Watch, Broadcast, RwLock, Poll Reactor
+Overshoot-capped liquid springs & gooey math   bmotion     -> 4ms substep springs, liquid overshoot cap, gooey bridges
+SSRF bypasses & polyglot SVG/HTML icons        bnet        -> IPv4/IPv6 SSRF guards, raster magic, 16 KiB head icon scan
 Untestable Random / TTY failure branches       btest       -> FailingRandom, TtyStdio (test_deps only)
 GPU-coupled sRGB math & idle animation drain   bui_tokens  -> caps: [] Palette, WCAG contrast, FrameClock
 No GSAP / Motion.dev parity in pure Blood      bui_motion  -> MotionEngine, Timeline, CustomEase, MorphSVG, FLIP, Springs
@@ -50,8 +55,8 @@ Procedural dither, physics & WGSL FX boilers   bui_fx      -> Bayer/FS/Atkinson,
 ```
 
 Verified on every sync and release:
-- **`100 / 100`** unit and contract tests passing across all 11 packages (`0` findings on `blood lint --json`)
-- **`61 / 61`** `scripts/verify-caps.sh` checks across all `11 / 11` manifests, including isolated negative `blood check` compiler proofs rejecting unauthorized `.Fs`, `.Net`, and `.Process` service wiring
+- **`158 / 158`** unit and contract tests passing across all 16 packages (`103` backend + `55` UI; `0` findings on `blood lint --json`)
+- **`82 / 82`** `scripts/verify-caps.sh` checks across all `16 / 16` manifests, including isolated negative `blood check` compiler proofs rejecting unauthorized `.Fs`, `.Net`, and `.Process` service wiring
 - **`0`** C/FFI files or blocks, **`0`** `.Net`/`.Process`/`.Clock` grants, **`0`** `std.sys.Host` bundles, and **`0`** ambient OS probes
 
 ## Architecture
@@ -61,8 +66,9 @@ Every package sits behind Blood's compile-time capability wall so downstream too
 ```mermaid
 flowchart LR
     subgraph Pure["Pure Core (caps: [])"]
-        bcore["bcore & bjson (CLI, version, budget, PrettyJson, errors)"]
-        bsched["bsched & blex (PSI/RAM BudgetState via bcore; 10+ lang NBNC)"]
+        bcore["bcore & bjson (CLI, budget, PrettyJson, strict & canonical JSON)"]
+        bcrypto["bcrypto & bstats (SHA-256, HMAC, Xoshiro256**, beta, bootstrap, sign-flip)"]
+        bsched["bsched, blex, bmotion & bnet (PSI/RAM, NBNC, liquid springs, SSRF)"]
         bui["bui_tokens, bui_motion & bui_fx (WCAG, GSAP+Motion parity, FX+WGSL)"]
         btest["btest (test_deps fakes)"]
     end
@@ -71,6 +77,7 @@ flowchart LR
         bio["bio (caps: [.Fs, .Stdio] - bounded I/O via bcore + bjson)"]
         bwalk["bwalk (caps: [.Fs] - confined symlink-safe walk, fnmatch)"]
         bseed["bseed (caps: [.Random] - fail-closed OS SipHash)"]
+        basync["basync (caps: [.Fs, .Scheduler] - Notify/Watch/Broadcast/RwLock & Poll Reactor)"]
     end
 
     wall["Compile-Time Wall (0 .Net, 0 .Process, 0 .Clock, 0 FFI, 0 Ambient Probes)"]
@@ -81,12 +88,14 @@ flowchart LR
     end
 
     bcore --> wall
+    bcrypto --> wall
     bsched --> wall
     bui --> wall
     btest --> wall
     bio --> wall
     bwalk --> wall
     bseed --> wall
+    basync --> wall
     wall --> busy
     wall --> apps
 ```
@@ -98,14 +107,14 @@ Requires [Blood `v0.0.26`](https://blood-lang.org) (plus `bun` for the verificat
 ```sh
 git clone https://github.com/trykA123/bloodykit.git && cd bloodykit
 
-# 1. Type-check, lint (0 findings), and run all 100 unit tests across all 11 packages
+# 1. Type-check, lint (0 findings), and run all 158 unit tests across all 16 packages
 blood --frozen check && blood lint && blood test
 
-# 2. Verify exact capability ceilings (61 checks + negative compiler proofs)
+# 2. Verify exact capability ceilings (82 checks + negative compiler proofs)
 sh scripts/verify-caps.sh
 ```
 
-Import any package directly in your `package.blood` via `.Git` pinned to `tag: "v0.2.0"` with explicit narrow `caps`:
+Import any package directly in your `package.blood` via `.Git` pinned to `tag: "v0.3.0"` with explicit narrow `caps`:
 
 ```blood
 Package {
@@ -114,24 +123,26 @@ Package {
     entry: "my_tool.main"
     caps: [.Env, .Fs, .Stdio]
     deps: [
-        Dep { name: "bcore", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.2.0", path: "libs/bcore" }, caps: [] }
-        Dep { name: "bjson", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.2.0", path: "libs/bjson" }, caps: [] }
-        Dep { name: "bio", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.2.0", path: "libs/bio" }, caps: [.Fs, .Stdio] }
-        Dep { name: "bui_tokens", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.2.0", path: "libs-ui/bui_tokens" }, caps: [] }
-        Dep { name: "bui_motion", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.2.0", path: "libs-ui/bui_motion" }, caps: [] }
-        Dep { name: "bui_fx", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.2.0", path: "libs-ui/bui_fx" }, caps: [] }
+        Dep { name: "bcore", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs/bcore" }, caps: [] }
+        Dep { name: "bjson", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs/bjson" }, caps: [] }
+        Dep { name: "bcrypto", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs/bcrypto" }, caps: [] }
+        Dep { name: "bstats", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs/bstats" }, caps: [] }
+        Dep { name: "bio", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs/bio" }, caps: [.Fs, .Stdio] }
+        Dep { name: "bui_tokens", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs-ui/bui_tokens" }, caps: [] }
+        Dep { name: "bui_motion", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs-ui/bui_motion" }, caps: [] }
+        Dep { name: "bui_fx", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs-ui/bui_fx" }, caps: [] }
     ]
     test_deps: [
-        Dep { name: "btest", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.2.0", path: "libs/btest" }, caps: [] }
+        Dep { name: "btest", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs/btest" }, caps: [] }
     ]
 }
 ```
 
-Sibling dependencies (`bio` -> `bcore`, `bjson`; `bsched` -> `bcore`; `bui_motion` -> `bui_tokens`) use bare workspace names so `blood pkg lock` resolves them transitively from the same locked commit.
+Sibling dependencies (`bio` -> `bcore`, `bjson`; `bsched` -> `bcore`; `bstats` -> `bcrypto`; `bui_motion` -> `bui_tokens`) use bare workspace names so `blood pkg lock` resolves them transitively from the same locked commit.
 
 ## Recipes
 
-Every snippet below is compile-checked against Blood `v0.0.26` (`bloodykit v0.2.0`) with zero lint findings.
+Every snippet below is compile-checked against Blood `v0.0.26` (`bloodykit v0.3.0`) with zero lint findings.
 
 ### 1. Uniform CLI + Structured JSON + Bounded I/O (`bcore`, `bjson`, `bio`)
 
@@ -261,12 +272,17 @@ Zero GPU or windowing dependencies so headless CLIs and system daemons stay mini
 | Package | `caps` | FFI | What it provides |
 | :--- | :--- | :--- | :--- |
 | [`libs/bcore`](libs/bcore) | `[]` | None | Pull-based `ArgCursor`, flag parsers, `OutputBudget`, `scan_version_flag`, `cpu_arch_name`, `format_version_output`, `format_io_error`, `io_error_code`, `cap_utf8`, `fmt_bytes_human`, `fmt_duration_ms`, `hex_encode`, `ScanStatus` |
-| [`libs/bjson`](libs/bjson) | `[]` | None | Single-pass `PrettyJson` compact/pretty writer, lossy-UTF-8 `push_json_bytes_lossy` / `quote_bytes_lossy`, structured `CliErrorJson` and `ErrorJson` |
+| [`libs/bjson`](libs/bjson) | `[]` | None | Single-pass `PrettyJson` compact/pretty writer, lossy-UTF-8 `push_json_bytes_lossy` / `quote_bytes_lossy`, `CliErrorJson`/`ErrorJson`, strict RFC 8259 parser (`parse_strict`, `parse_strict_raw`, duplicate-key & lone-surrogate rejection), and canonical sorted-key ASCII-safe JSON emitter (`emit_canonical`, `format_canonical_f64`) |
+| [`libs/bcrypto`](libs/bcrypto) | `[]` | None | FIPS 180-4 `Sha256` (`sha256_bytes`, `sha256_hex`, `sha256_text`), RFC 2104/4231 `HmacSha256`, constant-time `ct_eq`, and deterministic `SplitMix64` / `Xoshiro256StarStar` PRNGs |
+| [`libs/bstats`](libs/bstats) | `[]` | None | 9-term Lanczos `ln_gamma`, modified Lentz `regularized_incomplete_beta`, conservative `clopper_pearson_upper`, deterministic `task_cluster_paired_bootstrap`, exact Gray-code/MC `exact_sign_flip_p_value`, and `holm_bonferroni_stepdown` |
 | [`libs/bsched`](libs/bsched) | `[]` | None | Fail-closed integer-bp Linux `/proc/pressure/{memory,cpu}` & `/proc/meminfo` parsers, `Bucket` classifier, 2D CPU+RAM `BudgetState`, `recommend_jobs`, `recommend_cgroup_memory_high_mb` |
 | [`libs/bseed`](libs/bseed) | `[.Random]` | None | Fail-closed OS-entropy `random_sip_key()`, `secure_map`, and `secure_map_with_capacity` (HashDoS protection with zero fixed-seed fallback) |
 | [`libs/bio`](libs/bio) | `[.Fs, .Stdio]` | None | Bounded fd/mmap readers (`open_ro_map_or_stream` with 0-byte `/proc/*` fallback), `read_file_text_bounded`, EPIPE-safe `write_stdout`, `emit_cli_error`, non-TTY `read_stdin_bounded` |
 | [`libs/blex`](libs/blex) | `[]` | None | Polyglot comment/string state-machine lexer (Python, Rust, Blood, JS/TS, Go, C/C++, Java, Kotlin, Shell, SQL), scoped Rust `#[cfg(test)]` exclusion, exact NBNC LOC counting |
 | [`libs/bwalk`](libs/bwalk) | `[.Fs]` | None | Deterministic sorted symlink-safe `walk_repo` / `walk_repo_rel`, `resolve_confined`, linear-time `fnmatch_bytes` / `glob_match`, `language_for_path`, `is_test_path`, `O_NOFOLLOW` bounded reads |
+| [`libs/basync`](libs/basync) | `[.Fs, .Scheduler]` | None | Tokio-style coordination primitives (`Notify`, `Oneshot`, `Watch`, bounded ring `Broadcast`, writer-preferring `RwLock`, `Gate`, `OnceCell`) and ABA-safe non-blocking `Poll` + `Waker` + `TimerHeap` `Reactor` |
+| [`libs/bmotion`](libs/bmotion) | `[]` | None | Fixed-4ms-substep `spring_step`, liquid spring integrator (`liquid_spring_step`) with capped directional overshoot and exact zero-frame rest snap, UI presets, `reduced_motion_snap`, and smooth-min `gooey_bridge` |
+| [`libs/bnet`](libs/bnet) | `[]` | None | Fail-closed SSRF hostname and IPv4/IPv6 guards (`is_public_hostname`, `is_public_ipv4`, `is_public_ipv6` covering IPv4-mapped/NAT64/Teredo/6to4/ULA/link-local), anti-polyglot `validate_raster_magic`, and bounded 16 KiB `extract_head_icon_href` |
 | [`libs/btest`](libs/btest) | `[]` (`test_deps`) | None | Deterministic `test_sip_key()`, `FailingRandom`, `TtyStdio`, and `CliOutcome` helpers (0 bytes in release binaries) |
 
 ### UI, Motion & FX (`libs-ui/*`)
@@ -302,9 +318,9 @@ Every manifest in `bloodykit` declares its exact compile-time capability ceiling
 
 | Tier | Packages | Declared `caps` | Enforced invariants |
 | :--- | :--- | :--- | :--- |
-| **Pure computation (8 / 11)** | `bcore`, `bjson`, `bsched`, `blex`, `btest`, `bui_tokens`, `bui_motion`, `bui_fx` | `[]` | Zero host I/O, zero ambient probes, deterministic offline unit tests |
-| **Narrow host subsets (3 / 11)** | `bseed`, `bwalk`, `bio` | `[.Random]`, `[.Fs]`, `[.Fs, .Stdio]` | Bare sibling deps only (`Dep.caps` verified within target ceiling) |
-| **Explicitly banned (0 / 11)** | None | `.Net`, `.Process`, `.Clock`, `ffi:`, `allow_ffi: true`, `std.sys.Host` | Rejected structurally and by compiler `service_wiring` proofs |
+| **Pure computation (12 / 16)** | `bcore`, `bjson`, `bcrypto`, `bstats`, `bsched`, `blex`, `bmotion`, `bnet`, `btest`, `bui_tokens`, `bui_motion`, `bui_fx` | `[]` | Zero host I/O, zero ambient probes, deterministic offline unit tests |
+| **Narrow host subsets (4 / 16)** | `bseed`, `bwalk`, `bio`, `basync` | `[.Random]`, `[.Fs]`, `[.Fs, .Stdio]`, `[.Fs, .Scheduler]` | Bare sibling deps only (`Dep.caps` verified within target ceiling) |
+| **Explicitly banned (0 / 16)** | None | `.Net`, `.Process`, `.Clock`, `ffi:`, `allow_ffi: true`, `std.sys.Host` | Rejected structurally and by compiler `service_wiring` proofs |
 
 <details>
 <summary>Verification gate receipts (blood test, verify-caps.sh)</summary>
@@ -312,8 +328,8 @@ Every manifest in `bloodykit` declares its exact compile-time capability ceiling
 | Gate | Command | Verified Result |
 | :--- | :--- | :--- |
 | **Type-check & Lint** | `blood --frozen check && blood lint --json` | `ok: check`, `0` errors / `0` warnings / `0` advice |
-| **Unit & Contract Tests** | `blood test` | `100 / 100` passed (`0` failed, `0` skipped, `0` refused) |
-| **Capability & Negative Compiler Proofs** | `sh scripts/verify-caps.sh` | `manifests=11 PASS=61 FAIL=0` (positive narrow + negative `.Fs`, `.Net`, `.Process` compiler rejections) |
+| **Unit & Contract Tests** | `blood test` | `158 / 158` passed (`103` backend + `55` UI; `0` failed, `0` skipped, `0` refused) |
+| **Capability & Negative Compiler Proofs** | `sh scripts/verify-caps.sh` | `manifests=16 PASS=82 FAIL=0` (positive narrow + negative `.Fs`, `.Net`, `.Process` compiler rejections) |
 
 </details>
 

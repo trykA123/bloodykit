@@ -1,0 +1,7 @@
+/// bmotion: pure Blood spring integrators, liquid spring with overshoot cap, UI presets, and gooey bridge geometry.
+Package {
+    name: "bmotion"
+    src: "."
+    caps: []
+    test_caps: []
+}
