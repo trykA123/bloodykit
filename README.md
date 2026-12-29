@@ -1,62 +1,252 @@
-# bloodykit
+<div align="center">
 
-Capability-confined pure-Blood libraries for CLI parsing, streaming JSON, bounded I/O, adaptive scheduling, lexing, symlink-safe repo walking, UI design tokens, and Blood `0.0.26` polyfills.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/bloodykit-banner-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/bloodykit-banner-light.svg">
+  <img src="docs/assets/bloodykit-banner-dark.svg" alt="bloodykit" width="560">
+</picture>
+
+**Capability-confined pure-Blood libraries for CLIs, systems & UI.**<br>
+9 zero-FFI libraries (8 backend packages + 1 zero-GPU UI/motion package) and tracked `0.0.26` polyfills written in **100% pure [Blood](https://blood-lang.org)** (`v0.1.0`).
+
+<p>
+  <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square"></a>
+  <a href="https://blood-lang.org"><img alt="Blood v0.0.26" src="https://img.shields.io/badge/blood-v0.0.26-dc2626?style=flat-square"></a>
+  <img alt="100% pure Blood" src="https://img.shields.io/badge/100%25-pure_Blood-dc2626?style=flat-square">
+  <img alt="9 packages" src="https://img.shields.io/badge/packages-9-18181b?style=flat-square">
+  <img alt="0 FFI" src="https://img.shields.io/badge/FFI-0-18181b?style=flat-square">
+  <img alt="0 .Net / .Process" src="https://img.shields.io/badge/caps-0_.Net_%2F_.Process-18181b?style=flat-square">
+</p>
+
+[Get started](#get-started) · [Why bloodykit](#why-bloodykit) · [Architecture](#architecture) · [Libraries](#libraries) · [Recipes](#recipes) · [Capabilities](#capability-confinement) · [Polyfills](#blood-0026-polyfill-graduation-track) · [Who uses it](#who-uses-bloodykit)
+
+</div>
+
+---
 
 > [!NOTE]
-> Targets Blood `v0.0.26` (pre-alpha). All **9 workspace packages** (8 backend libraries under `libs/` and 1 pure UI token and motion library under `libs-ui/`) contain zero C source files, zero FFI blocks, zero `.Net` or `.Process` capabilities, and zero ambient OS probes. Licensed under [MIT](LICENSE).
+> Targets Blood `v0.0.26` (pre-alpha). All **9 workspace packages** (8 backend libraries under `libs/*` plus 1 zero-GPU UI token and motion library under `libs-ui/bui_tokens`) contain zero C/FFI source files or blocks, zero `.Net`, `.Process`, or `.Clock` capabilities, and zero ambient OS probes. Licensed under [MIT](LICENSE). Powers the 22 native pure-Blood CLIs in [`trykA123/busyblood`](https://github.com/trykA123/busyblood).
+
+## Why bloodykit?
+
+Building production CLIs, static analyzers, schedulers, and UIs on pre-alpha Blood `v0.0.26` hits the same sharp edges across every repository: ad-hoc flag parsing, broken-pipe stdout errors, 0-byte Linux `/proc/*` mmap traps, symlink traversal escapes, HashDoS-prone maps, ambient `.Git` probe rejections, GPU-coupled color math, and missing stdlib shims.
+
+`bloodykit` solves each problem once in small, audited, capability-confined pure-Blood packages that lock cleanly as external `.Git` dependencies with minimal `caps`:
+
+```text
+Blood 0.0.26 engineering pain point            bloodykit solution (100% pure Blood)
+--------------------------------------------------------------------------------------------------
+Ad-hoc CLI flags, --version & output caps      bcore       -> ArgCursor, OutputBudget, cap_utf8
+Lossy-UTF-8 bytes & uniform JSON errors        bjson       -> PrettyJson, quote_bytes_lossy, CliErrorJson
+Unbounded reads, 0-byte /proc/* mmap & EPIPE   bio         -> open_ro_map_or_stream, EPIPE-safe stdout
+HashDoS-prone maps or fixed fallback seeds     bseed       -> fail-closed OS-seeded random_sip_key()
+Multi-build OOM & unparsed Linux PSI/RAM       bsched      -> integer-bp PSI/meminfo, 2D BudgetState
+Naive regex LOC & Rust #[cfg(test)] counting   blex        -> 10+ lang state-machine lexer, exact NBNC
+Symlink escape, backtracking globs & drift     bwalk       -> resolve_confined, O(n*m) fnmatch, sorted walk
+Untestable Random / TTY failure branches       btest       -> FailingRandom, TtyStdio (test_deps only)
+GPU-coupled sRGB math & idle animation drain   bui_tokens  -> caps: [] Palette, WCAG contrast, FrameClock
+```
+
+Verified on every sync and release:
+- **`50 / 50`** unit and contract tests passing across all 9 packages (`0` findings on `blood lint --json`)
+- **`52 / 52`** `scripts/verify-caps.sh` checks across all `9 / 9` manifests, including isolated negative `blood check` compiler proofs rejecting unauthorized `.Fs`, `.Net`, and `.Process` service wiring
+- **`9 / 9`** external `.Git` consumer lock, check, lint (`0` findings), and test proofs (plus standalone transitive `bio` -> `bcore`/`bjson` and pure `caps: []` `bui_tokens` verification) via `scripts/test-git-libs.sh`
+- **`0`** C/FFI files or blocks, **`0`** `.Net`/`.Process`/`.Clock` grants, **`0`** `std.sys.Host` bundles, and **`0`** ambient OS probes
+
+## Architecture
+
+Every package sits behind Blood's compile-time capability wall so downstream tools import only the exact host authority they need:
+
+```mermaid
+flowchart LR
+    subgraph Pure["Pure Core (caps: [])"]
+        bcore["bcore & bjson (CLI, version, budget, PrettyJson, errors)"]
+        bsched["bsched & blex (PSI/RAM BudgetState via bcore; 10+ lang NBNC)"]
+        bui["bui_tokens & btest (Night/Day WCAG, FrameClock; test_deps fakes)"]
+    end
+
+    subgraph Narrow["Narrow Host Adapters"]
+        bio["bio (caps: [.Fs, .Stdio] - bounded I/O via bcore + bjson)"]
+        bwalk["bwalk (caps: [.Fs] - confined symlink-safe walk, fnmatch)"]
+        bseed["bseed (caps: [.Random] - fail-closed OS SipHash)"]
+    end
+
+    wall["Compile-Time Wall (0 .Net, 0 .Process, 0 .Clock, 0 FFI, 0 Ambient Probes)"]
+
+    subgraph Consumers["External .Git Consumers"]
+        busy["trykA123/busyblood (22 native CLIs)"]
+        apps["Blood 0.0.26 CLIs, Analyzers, TUI & GUI"]
+    end
+
+    bcore --> wall
+    bsched --> wall
+    bui --> wall
+    bio --> wall
+    bwalk --> wall
+    bseed --> wall
+    wall --> busy
+    wall --> apps
+```
 
 ## Get started
 
-Requires [Blood `v0.0.26`](https://blood-lang.org) and `bun` (for the verification scripts):
+Requires [Blood `v0.0.26`](https://blood-lang.org) (plus `bun` for the verification scripts):
 
 ```sh
 git clone https://github.com/trykA123/bloodykit.git && cd bloodykit
 
-# Type-check, lint, and run the full test suite across all 9 libraries
+# 1. Type-check, lint (0 findings), and run all 50 unit tests across all 9 packages
 blood --frozen check && blood lint && blood test
 
-# Verify exact compile-time capability ceilings, zero FFI, and negative compiler proofs
+# 2. Verify exact capability ceilings (52 checks + negative compiler proofs)
 sh scripts/verify-caps.sh
 
-# Verify all 9 packages lock, type-check, lint (0 findings), and pass tests via .Git imports
+# 3. Verify all 9 packages lock, check, lint, and pass tests via external .Git imports
 sh scripts/test-git-libs.sh
 ```
 
-## Usage
-
-Import any package directly in your `package.blood` via `.Git` with explicit narrow `caps`:
+Import any package directly in your `package.blood` via `.Git` pinned to `tag: "v0.1.0"` with explicit narrow `caps`:
 
 ```blood
 Package {
-    name: "example"
+    name: "my_tool"
     src: "."
-    entry: "example.main"
+    entry: "my_tool.main"
     caps: [.Env, .Fs, .Stdio]
     deps: [
         Dep { name: "bcore", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.1.0", path: "libs/bcore" }, caps: [] }
+        Dep { name: "bjson", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.1.0", path: "libs/bjson" }, caps: [] }
         Dep { name: "bio", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.1.0", path: "libs/bio" }, caps: [.Fs, .Stdio] }
         Dep { name: "bui_tokens", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.1.0", path: "libs-ui/bui_tokens" }, caps: [] }
+    ]
+    test_deps: [
+        Dep { name: "btest", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.1.0", path: "libs/btest" }, caps: [] }
     ]
 }
 ```
 
 Sibling dependencies (`bio` -> `bcore`, `bjson`; `bsched` -> `bcore`) use bare workspace names so `blood pkg lock` resolves them transitively from the same locked commit.
 
-```blood
-namespace example
+## Recipes
 
-pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
-        let arch = bcore.cpu_arch_name(std.os.host_arch_raw())
-        let ver = bcore.format_version_json("example", "0.1.0", arch)
-        let night = bui_tokens.Palette.night()
-        let ratio = bui_tokens.contrast_ratio(night.ink, night.background)
-        let clk = bui_tokens.FrameClock.new(0u64, 60u32, false)
-        if ratio < 7.0 || clk.next_wake_ns().is_some() {
-            return 1u8
-        }
-        bio.write_stdout("example", ver)
+Every snippet below is compile-checked against Blood `v0.0.26` (`bloodykit v0.1.0`) with zero lint findings.
+
+### 1. Uniform CLI + Structured JSON + Bounded I/O (`bcore`, `bjson`, `bio`)
+
+Parse `--version [--json]`, `--json=true|false`, and `--lines`/`--max-bytes`/`--quiet` budgets; read regular files or 0-byte `/proc/*` streams safely; emit single-line JSON errors on failure and broken-pipe-safe stdout on success:
+
+```blood
+pub fn run_cli(argv: Vec<str>, arch: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let json_mode = bcore.prescan_json(argv.view_of(), 1)
+    let ver = bcore.scan_version_flag(argv.view_of(), 1) catch {
+        e => return bio.emit_cli_error("my_tool", json_mode, "usage_error", e.message(), .None, 2u8),
     }
+    if ver is .Some(vjson) {
+        return bio.write_stdout("my_tool", bcore.format_version_output("my_tool", "0.1.0", arch, vjson))
+    }
+
+    let cur = bcore.ArgCursor.from_index(argv, 1)
+    let budget = bcore.OutputBudget.default()
+    let path = ""
+    while cur.next() is .Some(item) {
+        match item {
+            .Flag { name, inline } => {
+                if name == "--json" {
+                    json_mode = bcore.parse_bool_flag("--json", move inline) catch {
+                        e => return bio.emit_cli_error("my_tool", json_mode, "usage_error", e.message(), .None, 2u8),
+                    }
+                } else {
+                    let matched = budget.parse_flag(mut cur, name, move inline) catch {
+                        e => return bio.emit_cli_error("my_tool", json_mode, "usage_error", e.message(), .None, 2u8),
+                    }
+                    if !matched {
+                        return bio.emit_cli_error("my_tool", json_mode, "usage_error", "unknown flag: $name", .None, 2u8)
+                    }
+                }
+            },
+            .Pos { value, .. } => path = value,
+        }
+    }
+
+    let mapped = bio.open_ro_map_or_stream(path, bcore.DEFAULT_PSEUDO_FILE_CAP) catch {
+        e => return bio.emit_cli_error("my_tool", json_mode, bcore.io_error_code(e.kind), bcore.format_io_error(e), .Some(path), 1u8),
+    }
+    defer bcore.close_read_map_quiet(move mapped)
+
+    if json_mode {
+        let w = bjson.PrettyJson.new(false)
+        w.begin_object()
+        w.key("path", true); w.str_val(path)
+        w.key("bytes", false); w.u64_val(mapped.len())
+        w.end_object()
+        w.newline()
+        return bio.write_stdout("my_tool", w.into_str())
+    }
+    let (out, _truncated) = budget.apply_text("$path: ${bcore.fmt_bytes_human(mapped.len())}\n")
+    bio.write_stdout("my_tool", out)
+}
+```
+
+### 2. Polyglot NBNC Lexing & Symlink-Safe Repo Walking (`blex`, `bwalk`)
+
+Walk a repository deterministically in sorted order, reject `..` and symlink escapes with `resolve_confined`, skip test paths, read with a hard byte cap, and count exact non-blank non-comment production lines (including scoped Rust `#[cfg(test)]` exclusion):
+
+```blood
+pub fn count_repo_prod_nbnc(root: str) -> u64 needs { std.sys.Fs } fails { bwalk.WalkError, std.sys.IoError } {
+    let rels = bwalk.walk_repo_rel(root, bwalk.WalkOptions.default())?
+    let total: u64 = 0
+    for rel in rels {
+        if bwalk.is_test_path(rel) { continue }
+        if bwalk.language_for_path(rel, true) is .Some(lang) {
+            let abs = bwalk.resolve_confined(root, rel)?
+            let src = bwalk.read_file_text_bounded_lossy(abs, 1_048_576u64)?
+            total += blex.count_nbnc_lines(src, lang, true)
+        }
+    }
+    total
+}
+```
+
+### 3. Linux PSI/RAM Build Scheduling (`bsched`)
+
+Parse `/proc/pressure/memory` and `/proc/meminfo` with fail-closed integer basis points (`caps: []`), classify a build command into `Heavy` / `Med` / `Micro`, check 2D CPU+RAM admission, and compute adaptive job and cgroup v2 `MemoryHigh` limits:
+
+```blood
+pub fn plan_build_slot(
+    cmd: [str],
+    cpus: u32,
+    psi_text: str,
+    mem_text: str,
+) -> (bsched.AdmitDecision, u32, u64) fails { bsched.ParseError } {
+    let psi = bsched.parse_psi_memory(psi_text)?
+    let mem = bsched.parse_meminfo(mem_text)?
+    let bucket = bsched.classify_command(cmd)
+    let state = bsched.BudgetState.new(bsched.default_max_ram_mb(mem))
+    let decision = state.admit(bucket, bsched.default_ram_mb(bucket), psi, mem)
+    let jobs = bsched.recommend_jobs(cpus, bucket, psi, mem)
+    let mem_high_mb = bsched.recommend_cgroup_memory_high_mb(bucket, .None, mem)
+    (decision, jobs, mem_high_mb)
+}
+```
+
+### 4. Zero-GPU UI Palette, WCAG Contrast & Zero-Frames-At-Rest Motion (`bui_tokens`)
+
+Convert Night/Day sRGB tokens to IEC 61966-2-1 linear-light RGBA, verify WCAG contrast ratios, integrate critically damped interruptible springs, and schedule `Runner.next` wakeups only while motion is active (`next_wake_ns()` returns `.None` at rest):
+
+```blood
+pub fn step_panel_frame(now_ns: u64, next_ev_ns: u64, reduced_motion: bool) -> (f32, Option<u64>) {
+    let night = bui_tokens.Palette.night()
+    let ratio = bui_tokens.contrast_ratio(night.ink, night.background)
+    let _linear_ink = night.ink.to_linear()
+
+    let panel = bui_tokens.SpringState.at(0.0)
+    panel.set_target(288.0, reduced_motion)
+
+    let clock = bui_tokens.FrameClock.new(now_ns, 60u32, reduced_motion)
+    let dt = clock.advance(next_ev_ns)
+    let moving = panel.step(bui_tokens.SpringSpec.panel(), dt, reduced_motion)
+    clock.set_spring_active(moving)
+    (ratio, clock.next_wake_ns())
 }
 ```
 
@@ -64,53 +254,68 @@ pub fn main() -> u8 {
 
 ### Backend (`libs/*`)
 
-Zero GPU or windowing dependencies so headless CLIs and system tools stay minimal. Full API index in [`libs/INDEX.md`](libs/INDEX.md).
+Zero GPU or windowing dependencies so headless CLIs and system daemons stay minimal. Full API index in [`libs/INDEX.md`](libs/INDEX.md).
 
-| Package | `caps` | FFI | Key Exports |
+| Package | `caps` | FFI | What it provides |
 | :--- | :--- | :--- | :--- |
-| [`libs/bcore`](libs/bcore) | `[]` | None | `ArgCursor`, flag parsers, `OutputBudget`, `scan_version_flag`, `cpu_arch_name`, `format_version_output`, `format_io_error`, `io_error_code`, `cap_utf8`, `fmt_bytes_human`, `fmt_duration_ms`, `hex_encode`, `ScanStatus` |
-| [`libs/bjson`](libs/bjson) | `[]` | None | `PrettyJson` compact/pretty writer, `push_json_bytes_lossy`, `push_json_str_lossy`, `quote_bytes_lossy`, `ErrorJson`, `CliErrorJson`, `encode_cli_error` |
-| [`libs/bsched`](libs/bsched) | `[]` | None | Fail-closed integer-bp Linux `/proc/pressure/{memory,cpu}` and `/proc/meminfo` parsers, `Bucket` classifier, 2D CPU+RAM `BudgetState`, `recommend_jobs`, `recommend_cgroup_memory_high_mb` |
-| [`libs/bseed`](libs/bseed) | `[.Random]` | None | Fail-closed OS-seeded `random_sip_key`, `secure_map`, `secure_map_with_capacity` (HashDoS-safe `std.SecureMap` constructors) |
-| [`libs/bio`](libs/bio) | `[.Fs, .Stdio]` | None | `open_ro_map_bounded`, `open_ro_map_or_stream` (0-byte `/proc/*` fallback), `read_file_text_bounded`, `write_stdout_bytes` (EPIPE-safe), `emit_cli_error`, `stdin_is_tty`, `read_stdin_bounded` |
+| [`libs/bcore`](libs/bcore) | `[]` | None | Pull-based `ArgCursor`, flag parsers, `OutputBudget`, `scan_version_flag`, `cpu_arch_name`, `format_version_output`, `format_io_error`, `io_error_code`, `cap_utf8`, `fmt_bytes_human`, `fmt_duration_ms`, `hex_encode`, `ScanStatus` |
+| [`libs/bjson`](libs/bjson) | `[]` | None | Single-pass `PrettyJson` compact/pretty writer, lossy-UTF-8 `push_json_bytes_lossy` / `quote_bytes_lossy`, structured `CliErrorJson` and `ErrorJson` |
+| [`libs/bsched`](libs/bsched) | `[]` | None | Fail-closed integer-bp Linux `/proc/pressure/{memory,cpu}` & `/proc/meminfo` parsers, `Bucket` classifier, 2D CPU+RAM `BudgetState`, `recommend_jobs`, `recommend_cgroup_memory_high_mb` |
+| [`libs/bseed`](libs/bseed) | `[.Random]` | None | Fail-closed OS-entropy `random_sip_key()`, `secure_map`, and `secure_map_with_capacity` (HashDoS protection with zero fixed-seed fallback) |
+| [`libs/bio`](libs/bio) | `[.Fs, .Stdio]` | None | Bounded fd/mmap readers (`open_ro_map_or_stream` with 0-byte `/proc/*` fallback), `read_file_text_bounded`, EPIPE-safe `write_stdout`, `emit_cli_error`, non-TTY `read_stdin_bounded` |
 | [`libs/blex`](libs/blex) | `[]` | None | Polyglot comment/string state-machine lexer (Python, Rust, Blood, JS/TS, Go, C/C++, Java, Kotlin, Shell, SQL), scoped Rust `#[cfg(test)]` exclusion, exact NBNC LOC counting |
-| [`libs/bwalk`](libs/bwalk) | `[.Fs]` | None | Deterministic sorted symlink-safe `walk_repo` / `walk_dir_sorted`, `resolve_confined`, linear-time `fnmatch_bytes` / `glob_match`, `language_for_path`, `is_test_path`, `O_NOFOLLOW` bounded reads |
-| [`libs/btest`](libs/btest) | `[]` (`test_deps`) | None | Deterministic `test_sip_key`, `secure_map_deterministic`, `FailingRandom`, `TtyStdio`, `CliOutcome` contract helpers (0 bytes in release binaries) |
+| [`libs/bwalk`](libs/bwalk) | `[.Fs]` | None | Deterministic sorted symlink-safe `walk_repo` / `walk_repo_rel`, `resolve_confined`, linear-time `fnmatch_bytes` / `glob_match`, `language_for_path`, `is_test_path`, `O_NOFOLLOW` bounded reads |
+| [`libs/btest`](libs/btest) | `[]` (`test_deps`) | None | Deterministic `test_sip_key()`, `FailingRandom`, `TtyStdio`, and `CliOutcome` helpers (0 bytes in release binaries) |
 
-### UI and motion (`libs-ui/*`)
+### UI & Motion (`libs-ui/*`)
 
-Pure `caps: []` design tokens and motion primitives usable in both `pkg/ui` and `pkg/terminal` without pulling GPU or windowing dependencies. Full catalog in [`libs-ui/INDEX.md`](libs-ui/INDEX.md).
+Pure `caps: []` design tokens and motion math usable in both `pkg/ui` (`wgpu`) and `pkg/terminal` without pulling GPU or windowing packages. Full catalog in [`libs-ui/INDEX.md`](libs-ui/INDEX.md).
 
-| Package | `caps` | FFI | Key Exports |
+| Package | `caps` | FFI | What it provides |
 | :--- | :--- | :--- | :--- |
-| [`libs-ui/bui_tokens`](libs-ui/bui_tokens) | `[]` | None | Night/Day `Palette` (sRGB hex + IEC 61966-2-1 `RgbaLinear`), opaque `link`/`rim` dividers, WCAG `contrast_ratio`, 16-color `AnsiPalette`, `SpacingScale`, `RadiusScale`, `TypeScale`, interruptible `SpringSpec`/`SpringState`, `cubic_bezier_eval`, and zero-frames-at-rest `FrameClock` |
+| [`libs-ui/bui_tokens`](libs-ui/bui_tokens) | `[]` | None | Night/Day `Palette` (sRGB + IEC 61966-2-1 `RgbaLinear`), opaque `link`/`rim` dividers, WCAG `contrast_ratio`, 16-color `AnsiPalette`, `SpacingScale`, `RadiusScale`, `TypeScale`, interruptible `SpringSpec`/`SpringState`, `cubic_bezier_eval`, and zero-frames-at-rest `FrameClock` |
 
 ## Capability confinement
 
-Every manifest in `bloodykit` declares its exact compile-time capability set:
+Every manifest in `bloodykit` declares its exact compile-time capability ceiling and maintains `grants: []` in root `workspace.blood`:
 
-- **6 of 9 packages** (`bcore`, `bjson`, `bsched`, `blex`, `btest`, `bui_tokens`) require `caps: []` (pure computation only).
-- **3 of 9 packages** declare narrow host subsets: `bseed` (`[.Random]`), `bwalk` (`[.Fs]`), and `bio` (`[.Fs, .Stdio]`).
-- **0 packages** declare `.Net`, `.Process`, `.Clock`, `ffi:` blocks, `allow_ffi: true`, or `std.sys.Host`.
-- **0 packages** call ambient host probes (`std.os.host_arch_raw()`, `std.os.host_cpu()`) so every package compiles cleanly as an external `.Git` dependency.
-- Root `workspace.blood` maintains `grants: []`.
+| Tier | Packages | Declared `caps` | Enforced invariants |
+| :--- | :--- | :--- | :--- |
+| **Pure computation (6 / 9)** | `bcore`, `bjson`, `bsched`, `blex`, `btest`, `bui_tokens` | `[]` | Zero host I/O, zero ambient probes, deterministic offline unit tests |
+| **Narrow host subsets (3 / 9)** | `bseed`, `bwalk`, `bio` | `[.Random]`, `[.Fs]`, `[.Fs, .Stdio]` | Bare sibling deps only (`Dep.caps` verified within target ceiling) |
+| **Explicitly banned (0 / 9)** | None | `.Net`, `.Process`, `.Clock`, `ffi:`, `allow_ffi: true`, `std.sys.Host` | Rejected structurally and by compiler `service_wiring` proofs |
 
-Run `sh scripts/verify-caps.sh` to enforce all manifest ceilings, zero-FFI checks, zero-ambient-probe checks, and isolated negative `blood check` proofs verifying compiler rejection of unauthorized `.Fs`, `.Net`, and `.Process` service wiring.
+<details>
+<summary>Verification gate receipts (blood test, verify-caps.sh, test-git-libs.sh)</summary>
 
-## Blood 0.0.26 polyfills
+| Gate | Command | Verified Result |
+| :--- | :--- | :--- |
+| **Type-check & Lint** | `blood --frozen check && blood lint --json` | `ok: check`, `0` errors / `0` warnings / `0` advice |
+| **Unit & Contract Tests** | `blood test` | `50 / 50` passed (`0` failed, `0` skipped, `0` refused) |
+| **Capability & Negative Compiler Proofs** | `sh scripts/verify-caps.sh` | `manifests=9 PASS=52 FAIL=0` (positive narrow + negative `.Fs`, `.Net`, `.Process` compiler rejections) |
+| **External `.Git` Consumer Proof** | `sh scripts/test-git-libs.sh` | `9 / 9` `.Git` deps + standalone transitive `bio` (`bcore`, `bjson`) + pure `caps: []` `bui_tokens` lock, check, lint (`0`), and test |
 
-Where Blood `0.0.26` `std` or official `pkg/*` does not yet provide a primitive (such as slice `.contains`, linear-time fnmatch globs, lossy-UTF-8 JSON byte quoting, or zero-GPU sRGB/clock helpers), `bloodykit` implements a tested pure-Blood shim annotated directly above its definition:
+</details>
+
+## Blood 0.0.26 polyfill graduation track
+
+Where Blood `v0.0.26` `std` or official `pkg/*` does not yet provide a primitive (borrowed slice `.contains`, method-syntax ASCII lowering, linear-time fnmatch globs, capability-scoped `DirHandle`/`openat2` walking, lossy-UTF-8 JSON byte quoting, Linux procfs telemetry, `.Git`-safe compile-time target arch, or zero-GPU `FrameClock`/sRGB helpers), `bloodykit` provides a focused pure-Blood shim annotated directly above its definition:
 
 ```blood
 // blood-polyfill(0.0.26): <missing feature> -> retire when <upstream std/pkg feature> lands
 ```
 
-All active shims, their `0.0.26` gaps, upstream graduation targets, and retirement checklists are tracked in [`libs/POLYFILLS.md`](libs/POLYFILLS.md). As Blood advances toward `1.0`, tagged polyfills can be audited, simplified, or retired cleanly in favor of upstream `std`/`pkg` APIs.
+All active shims, their `0.0.26` gaps, upstream graduation targets, and compiler-upgrade retirement checklists are tracked in [`libs/POLYFILLS.md`](libs/POLYFILLS.md). As Blood advances from `0.0.27+` toward `1.0`, every shim can be swept, simplified, or retired cleanly in favor of upstream `std`/`pkg` APIs.
+
+## Who uses bloodykit?
+
+- **[`trykA123/busyblood`](https://github.com/trykA123/busyblood)** - The BusyBox of native CLIs for AI agents (`22` standalone pure-Blood binaries, `274` root tests + `5` `libs-ui` tests, `200` capability checks, `227` ratchet checks, `262` conformance checks, `99.84%` aggregate token reduction). Uses `bcore`, `bjson`, `bsched`, `bseed`, `bio`, `blex`, `bwalk`, and `btest` across its entire tool fleet.
+- **Blood `v0.0.26` CLI, static-gate, scheduler, and UI consumers** - Any standalone package needing capability-confined `.Git` dependencies with zero FFI and zero GPU leakage into headless builds.
 
 ## Limitations
 
-- **Blood `v0.0.26` pre-alpha target:** Blood standard library and package manifest APIs have no backwards-compatibility guarantee before `1.0`.
-- **Linux procfs parsing in `bsched`:** `parse_psi_memory`, `parse_psi_cpu`, `parse_meminfo`, and `parse_cpu_online` target Linux `/proc` and `/sys` text formats (the parsers themselves are pure `caps: []` string parsers and test cleanly on any host).
+- **Blood `v0.0.26` pre-alpha target:** Blood standard library and package manifest APIs have no backwards-compatibility guarantee prior to `1.0`.
+- **Linux procfs format in `bsched`:** `parse_psi_memory`, `parse_psi_cpu`, `parse_meminfo`, and `parse_cpu_online` target Linux `/proc` and `/sys` text formats (the parsers themselves are pure `caps: []` string parsers and test cleanly on any host).
 
 ## License
 

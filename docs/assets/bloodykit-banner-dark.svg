@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 160" width="640" height="160" role="img" aria-label="bloodykit - 9 capability-confined pure-Blood libraries for CLIs, systems and UI (v0.1.0)">
+  <defs>
+    <linearGradient id="bg-dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b0b0e"/>
+      <stop offset="100%" stop-color="#141419"/>
+    </linearGradient>
+    <linearGradient id="drop-red" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ef4444"/>
+      <stop offset="100%" stop-color="#b91c1c"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="638" height="158" rx="14" fill="url(#bg-dark)" stroke="#27272a" stroke-width="1.5"/>
+  <!-- Subtle technical grid accent -->
+  <g stroke="#ffffff" stroke-opacity="0.035" stroke-width="1">
+    <line x1="128" y1="1" x2="128" y2="159"/>
+    <line x1="1" y1="112" x2="639" y2="112"/>
+  </g>
+  <!-- Emblem: module square + crimson droplet + { } library braces -->
+  <g transform="translate(30, 32)">
+    <rect x="0" y="0" width="68" height="68" rx="14" fill="#18181d" stroke="#dc2626" stroke-opacity="0.55" stroke-width="1.5"/>
+    <path d="M34 12 C34 12 52 33 52 44 C52 53.9 43.9 60 34 60 C24.1 60 16 53.9 16 44 C16 33 34 12 34 12 Z" fill="url(#drop-red)"/>
+    <path d="M30.5 36.2 C28.2 36.2 27.6 37.6 27.6 39.8 L27.6 41.3 C27.6 42.8 26.5 43.7 25 44 C26.5 44.3 27.6 45.2 27.6 46.7 L27.6 48.2 C27.6 50.4 28.2 51.8 30.5 51.8" fill="none" stroke="#fafafa" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M37.5 36.2 C39.8 36.2 40.4 37.6 40.4 39.8 L40.4 41.3 C40.4 42.8 41.5 43.7 43 44 C41.5 44.3 40.4 45.2 40.4 46.7 L40.4 48.2 C40.4 50.4 39.8 51.8 37.5 51.8" fill="none" stroke="#fafafa" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <!-- Wordmark -->
+  <text x="150" y="76" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="48" font-weight="700" letter-spacing="-1.5">
+    <tspan fill="#ef4444">bloody</tspan><tspan fill="#fafafa">kit</tspan>
+  </text>
+  <!-- Tagline strip -->
+  <text x="152" y="102" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13.5" font-weight="500" fill="#a1a1aa" letter-spacing="0.2">
+    Capability-confined pure-Blood libraries for CLIs, systems &amp; UI.
+  </text>
+  <!-- Footer telemetry bar -->
+  <text x="32" y="140" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#71717a" letter-spacing="0.45">
+    9 PURE BLOOD LIBS &#160;·&#160; ZERO FFI &#160;·&#160; ZERO .NET / .PROCESS &#160;·&#160; 0.0.26 POLYFILLS
+  </text>
+  <rect x="566" y="127" width="50" height="18" rx="4" fill="#dc2626" fill-opacity="0.16" stroke="#dc2626" stroke-opacity="0.45" stroke-width="1"/>
+  <text x="591" y="139.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="700" fill="#f87171">v0.1.0</text>
+</svg>
