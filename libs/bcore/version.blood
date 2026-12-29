@@ -1,0 +1,85 @@
+/// Shared toolkit/toolchain version constants and `@cold` `--version` formatters (`caps: []`).
+namespace bcore
+
+/// Default toolkit release version constant.
+pub const TOOLKIT_VERSION: str = "0.2.1"
+
+/// Pinned Blood toolchain version used to build this workspace.
+pub const BLOOD_TOOLCHAIN_VERSION: str = "0.0.26"
+
+/// Maps an optional `std.os.CpuArch` value to a stable architecture string (`caps: []`, pure).
+/// Callers pass `std.os.host_arch_raw()` from their root binary so `bcore` stays `.Git`-importable.
+@cold
+pub fn cpu_arch_name(arch: Option<std.os.CpuArch>) -> str {
+    match arch {
+        .Some(.X86_64) => "x86_64",
+        .Some(.Aarch64) => "aarch64",
+        .None => "unknown",
+    }
+}
+
+/// Formats `--version` / `-V` text output: `<name> <version> (blood 0.0.26; blood; <arch>)\n`.
+@cold
+pub fn format_version_text(name: str, version: str, arch: str) -> str {
+    "$name $version (blood $BLOOD_TOOLCHAIN_VERSION; blood; $arch)\n"
+}
+
+/// Formats `--version --json` output as one compact JSON line terminated by `\n`.
+@cold
+pub fn format_version_json(name: str, version: str, arch: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", name)
+    w.field_str("version", version)
+    w.field_str("blood", BLOOD_TOOLCHAIN_VERSION)
+    w.field_str("impl", "blood")
+    w.field_str("arch", arch)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// Formats `--version` / `-V` output in either JSON or text mode.
+@cold
+pub fn format_version_output(name: str, version: str, arch: str, json_mode: bool) -> str {
+    if json_mode {
+        format_version_json(name, version, arch)
+    } else {
+        format_version_text(name, version, arch)
+    }
+}
+
+/// Scans `args[start..]` before `"--"` for `--version` or `-V`.
+/// Rejects `--version=VAL` / `-V=VAL` and invalid `--json=<VAL>` (when a version flag is present) with `FlagError`.
+/// Returns `.Some(json_mode)` if a version flag was found, or `.None` otherwise.
+@cold
+pub fn scan_version_flag(args: [str], start: u64) -> Option<bool> fails { FlagError } {
+    let found = false
+    let json_on = false
+    let bad_json = false
+    for i in start..args.len() {
+        let a = args[i]
+        if a == "--" { break }
+        if a == "--version" || a == "-V" {
+            found = true
+        } else if a.starts_with("--version=") {
+            fail FlagError { msg: "--version does not take a value" }
+        } else if a.starts_with("-V=") {
+            fail FlagError { msg: "-V does not take a value" }
+        } else if a == "--json" || a == "--json=true" {
+            json_on = true
+        } else if a == "--json=false" {
+            json_on = false
+        } else if a.starts_with("--json=") {
+            bad_json = true
+        }
+    }
+    if found {
+        if bad_json {
+            fail FlagError { msg: "invalid --json value: expected true or false" }
+        }
+        .Some(json_on)
+    } else {
+        .None
+    }
+}

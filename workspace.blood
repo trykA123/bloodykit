@@ -1,0 +1,6 @@
+/// bloodykit: capability-confined pure-Blood libraries for CLI, systems, UI tokens, and 0.0.26 polyfills.
+Workspace {
+    toolchain: "0.0.26"
+    members: ["libs/*", "libs-ui/*"]
+    grants: []
+}
