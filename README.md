@@ -7,7 +7,7 @@
 </picture>
 
 **Capability-confined pure-Blood libraries for CLIs, systems & UI.**<br>
-19 zero-FFI libraries (16 backend packages + 3 zero-GPU UI/motion/FX packages) and tracked `0.0.28` polyfills written in **100% pure [Blood](https://blood-lang.org)** (`v0.3.0`).
+19 zero-FFI libraries (16 backend packages + 3 zero-GPU UI/motion/FX packages) and tracked `0.0.28` polyfills written in **100% pure [Blood](https://blood-lang.org)** (`v0.4.0`).
 
 <p>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square"></a>
@@ -58,8 +58,9 @@ Procedural dither, physics & WGSL FX boilers   bui_fx      -> Bayer/FS/Atkinson,
 ```
 
 Verified on every sync and release:
-- **`158 / 158`** unit and contract tests passing across all 16 packages (`103` backend + `55` UI; `0` findings on `blood lint --json`)
-- **`82 / 82`** `scripts/verify-caps.sh` checks across all `16 / 16` manifests, including isolated negative `blood check` compiler proofs rejecting unauthorized `.Fs`, `.Net`, and `.Process` service wiring
+- **`182 / 182`** unit and contract tests passing across all 19 packages (`127` backend + `55` UI; `0` findings on `blood lint --json`)
+- **`96 / 96`** `scripts/verify-caps.sh` checks across all `19 / 19` manifests, including isolated negative `blood check` compiler proofs rejecting unauthorized `.Fs`, `.Net`, and `.Process` service wiring
+- **`19 / 19`** external `.Git` library imports verified end-to-end by `scripts/test-git-libs.sh` (including standalone transitive `bio`, `bstats`, `bui_motion`, and `bnet` resolution)
 - **`0`** C/FFI files or blocks, **`0`** `.Net`/`.Process`/`.Clock` grants, **`0`** `std.sys.Host` bundles, and **`0`** ambient OS probes
 
 ## Architecture
@@ -110,14 +111,15 @@ Requires [Blood `v0.0.28`](https://blood-lang.org) (plus `bun` for the verificat
 ```sh
 git clone https://github.com/trykA123/bloodykit.git && cd bloodykit
 
-# 1. Type-check, lint (0 findings), and run all 158 unit tests across all 16 packages
+# 1. Type-check, lint (0 findings), and run all 182 unit tests across all 19 packages
 blood --frozen check && blood lint && blood test
 
-# 2. Verify exact capability ceilings (82 checks + negative compiler proofs)
+# 2. Verify exact capability ceilings (96 checks across 19 manifests + negative compiler proofs) and 19/19 .Git imports
 sh scripts/verify-caps.sh
+sh scripts/test-git-libs.sh
 ```
 
-Import any package directly in your `package.blood` via `.Git` pinned to `tag: "v0.3.0"` with explicit narrow `caps`:
+Import any package directly in your `package.blood` via `.Git` pinned to `tag: "v0.4.0"` with explicit narrow `caps`:
 
 ```blood
 Package {
@@ -126,17 +128,17 @@ Package {
     entry: "my_tool.main"
     caps: [.Env, .Fs, .Stdio]
     deps: [
-        Dep { name: "bcore", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs/bcore" }, caps: [] }
-        Dep { name: "bjson", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs/bjson" }, caps: [] }
-        Dep { name: "bcrypto", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs/bcrypto" }, caps: [] }
-        Dep { name: "bstats", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs/bstats" }, caps: [] }
-        Dep { name: "bio", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs/bio" }, caps: [.Fs, .Stdio] }
-        Dep { name: "bui_tokens", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs-ui/bui_tokens" }, caps: [] }
-        Dep { name: "bui_motion", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs-ui/bui_motion" }, caps: [] }
-        Dep { name: "bui_fx", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs-ui/bui_fx" }, caps: [] }
+        Dep { name: "bcore", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.4.0", path: "libs/bcore" }, caps: [] }
+        Dep { name: "bjson", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.4.0", path: "libs/bjson" }, caps: [] }
+        Dep { name: "bcrypto", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.4.0", path: "libs/bcrypto" }, caps: [] }
+        Dep { name: "bstats", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.4.0", path: "libs/bstats" }, caps: [] }
+        Dep { name: "bio", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.4.0", path: "libs/bio" }, caps: [.Fs, .Stdio] }
+        Dep { name: "bui_tokens", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.4.0", path: "libs-ui/bui_tokens" }, caps: [] }
+        Dep { name: "bui_motion", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.4.0", path: "libs-ui/bui_motion" }, caps: [] }
+        Dep { name: "bui_fx", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.4.0", path: "libs-ui/bui_fx" }, caps: [] }
     ]
     test_deps: [
-        Dep { name: "btest", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.3.0", path: "libs/btest" }, caps: [] }
+        Dep { name: "btest", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.4.0", path: "libs/btest" }, caps: [] }
     ]
 }
 ```
@@ -145,7 +147,7 @@ Sibling dependencies (`bio` -> `bcore`, `bjson`; `bsched` -> `bcore`; `bstats` -
 
 ## Recipes
 
-Every snippet below is compile-checked against Blood `v0.0.28` (`bloodykit v0.3.0`) with zero lint findings.
+Every snippet below is compile-checked against Blood `v0.0.28` (`bloodykit v0.4.0`) with zero lint findings.
 
 ### 1. Uniform CLI + Structured JSON + Bounded I/O (`bcore`, `bjson`, `bio`)
 
@@ -329,13 +331,14 @@ Every manifest in `bloodykit` declares its exact compile-time capability ceiling
 | **Explicitly banned (0 / 19)** | None | `.Net`, `.Process`, `.Clock`, `ffi:`, `allow_ffi: true`, `std.sys.Host` | Rejected structurally and by compiler `service_wiring` proofs |
 
 <details>
-<summary>Verification gate receipts (blood test, verify-caps.sh)</summary>
+<summary>Verification gate receipts (182 tests, 96 cap checks, 19/19 .Git deps)</summary>
 
 | Gate | Command | Verified Result |
 | :--- | :--- | :--- |
 | **Type-check & Lint** | `blood --frozen check && blood lint --json` | `ok: check`, `0` errors / `0` warnings / `0` advice |
-| **Unit & Contract Tests** | `blood test` | `158 / 158` passed (`103` backend + `55` UI; `0` failed, `0` skipped, `0` refused) |
-| **Capability & Negative Compiler Proofs** | `sh scripts/verify-caps.sh` | `manifests=16 PASS=82 FAIL=0` (positive narrow + negative `.Fs`, `.Net`, `.Process` compiler rejections) |
+| **Unit & Contract Tests** | `blood test` | `182 / 182` passed (`127` backend + `55` UI; `0` failed, `0` skipped, `0` refused) |
+| **Capability & Negative Compiler Proofs** | `sh scripts/verify-caps.sh` | `manifests=19 PASS=96 FAIL=0` (positive narrow + negative `.Fs`, `.Net`, `.Process` compiler rejections) |
+| **External `.Git` Library Proof** | `sh scripts/test-git-libs.sh` | `19 / 19` `.Git` deps + standalone transitive `bio`, `bstats`, `bui_motion`, & `bnet` lock, check, lint (`0`), and test |
 
 </details>
 
