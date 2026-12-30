@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/tryka123/bloodykit.svg)](https://bloodpkg.org/pkg/tryka123/bloodykit/)
+
 <div align="center">
 
 <picture>
