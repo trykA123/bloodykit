@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-# Capability confinement, FFI hygiene, and .Git-publishability verifier for bloodykit (16/16 libs).
+# Capability confinement, FFI hygiene, and .Git-publishability verifier for bloodykit (19/19 libs).
 # 1. Structurally parses every libs/*/package.blood and libs-ui/*/package.blood:
-#    - verifies exact expected manifest count (16/16) and exact top-level caps: [...]
+#    - verifies exact expected manifest count (19/19) and exact top-level caps: [...]
 #    - verifies every production Dep declares explicit caps: [...] within its target ceiling
 #    - enforces 0 .Net, 0 .Process, 0 .Clock, 0 ffi: blocks, 0 allow_ffi: true, 0 relative ../ .Path deps
 # 2. Verifies zero std.sys.Host, zero btest in production code, and zero ambient OS probes
@@ -151,7 +151,10 @@ const EXACT_CAPS: Record<string, string[]> = {
   bsched: [],
   blex: [],
   bmotion: [],
+  bhtml: [],
+  burl: [],
   bnet: [],
+  badblock: [],
   btest: [],
   bui_tokens: [],
   bui_motion: [],
@@ -339,7 +342,7 @@ run_cap_proof() {
     expect_deny_cap="$4"
     pdir="$TMP_ROOT/$name"
     mkdir -p "$pdir/.git" "$pdir/pkg"
-    printf 'Workspace {\n    toolchain: "0.0.26"\n    members: ["pkg"]\n    grants: []\n}\n' > "$pdir/workspace.blood"
+    printf 'Workspace {\n    toolchain: "0.0.28"\n    members: ["pkg"]\n    grants: []\n}\n' > "$pdir/workspace.blood"
     printf 'Package {\n    name: "%s"\n    src: "."\n    entry: "%s.main"\n    caps: %s\n}\n' "$name" "$name" "$caps_list" > "$pdir/pkg/package.blood"
     printf 'namespace %s\npub fn main() -> u8 {\n    %s\n}\n' "$name" "$provide_body" > "$pdir/pkg/main.blood"
     set +e
