@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
 
-# Capability confinement, FFI hygiene, and .Git-publishability verifier for bloodykit (19/19 libs).
+# Capability confinement, FFI hygiene, and .Git-publishability verifier for bloodykit (23/23 libs).
 # 1. Structurally parses every libs/*/package.blood and libs-ui/*/package.blood:
-#    - verifies exact expected manifest count (19/19) and exact top-level caps: [...]
+#    - verifies exact expected manifest count (23/23) and exact top-level caps: [...]
 #    - verifies every production Dep declares explicit caps: [...] within its target ceiling
 #    - enforces 0 .Net, 0 .Process, 0 .Clock, 0 ffi: blocks, 0 allow_ffi: true, 0 relative ../ .Path deps
 # 2. Verifies zero std.sys.Host, zero btest in production code, and zero ambient OS probes
@@ -155,6 +155,10 @@ const EXACT_CAPS: Record<string, string[]> = {
   burl: [],
   bnet: [],
   badblock: [],
+  bproxy: [],
+  bhttp_mw: [],
+  bpinyin: [],
+  bthumbhash: [],
   btest: [],
   bui_tokens: [],
   bui_motion: [],

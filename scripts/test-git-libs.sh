@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-# End-to-end regression test proving all 19 bloodykit libraries
-# (16 backend: bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, bhtml, burl, bnet, badblock, btest;
+# End-to-end regression test proving all 23 bloodykit libraries
+# (20 backend: bcore, bjson, bcrypto, bstats, bsched, bseed, bio, blex, bwalk, basync, bmotion, bhtml, burl, bnet, badblock, bproxy, bhttp_mw, bpinyin, bthumbhash, btest;
 #  3 UI/motion/FX: bui_tokens, bui_motion, bui_fx)
 # lock, type-check, lint (0 findings), and pass tests when imported as external `.Git` dependencies.
 #
@@ -65,7 +65,7 @@ CONSUMER="$TMP_WORK/consumer"
 mkdir -p "$CONSUMER"
 
 cat > "$CONSUMER/package.blood" <<EOF
-/// Standalone external .Git consumer regression package for all 19 bloodykit libraries.
+/// Standalone external .Git consumer regression package for all 23 bloodykit libraries.
 Package {
     name: "consumer"
     src: "."
@@ -88,6 +88,10 @@ Package {
         Dep { name: "burl", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/burl" }, caps: [] }
         Dep { name: "bnet", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bnet" }, caps: [] }
         Dep { name: "badblock", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/badblock" }, caps: [] }
+        Dep { name: "bproxy", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bproxy" }, caps: [] }
+        Dep { name: "bhttp_mw", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bhttp_mw" }, caps: [] }
+        Dep { name: "bpinyin", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bpinyin" }, caps: [] }
+        Dep { name: "bthumbhash", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bthumbhash" }, caps: [] }
         Dep { name: "bui_tokens", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs-ui/bui_tokens" }, caps: [] }
         Dep { name: "bui_motion", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs-ui/bui_motion" }, caps: [] }
         Dep { name: "bui_fx", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs-ui/bui_fx" }, caps: [] }
@@ -99,7 +103,7 @@ Package {
 EOF
 
 cat > "$CONSUMER/main.blood" <<'EOF'
-/// External consumer exercising all 18 runtime bloodykit libraries via .Git dependencies.
+/// External consumer exercising all 22 runtime bloodykit libraries via .Git dependencies.
 namespace consumer
 
 /// Verifies all backend and UI/motion/FX bloodykit packages together.
@@ -136,6 +140,11 @@ pub fn main() -> u8 {
             !bnet.is_public_ipv4(127, 0, 0, 1)
         let ab_ok = badblock.match_domain("ads.tracker.example", "tracker.example") &&
             badblock.compile("||tracker.example^\n") is .Ok(_)
+        let proxy_ok = bproxy.parse_proxy_url("socks5h://127.0.0.1:1080") is .Ok(_) &&
+            bproxy.should_bypass_proxy("10.0.0.0/8", "10.1.2.3", .None)
+        let mw_ok = bhttp_mw.accepts_gzip("gzip, deflate") && !bhttp_mw.accepts_gzip("gzip;q=0")
+        let py_ok = bpinyin.to_pinyin_initials("星际穿越") == "xjcy"
+        let th_ok = bthumbhash.Orientation.Rotate90.swaps_dimensions()
         let night = bui_tokens.Palette.night()
         let ui_ok = bui_tokens.contrast_ratio(night.ink, night.background) >= 7.0 &&
             bui_motion.clamp_f64(1.5, 0.0, 1.0) == 1.0 &&
@@ -146,7 +155,7 @@ pub fn main() -> u8 {
         } catch {
             std.os.Errno { .. } => false,
         }
-        if !key_ok || err_line.is_empty() || !strict_ok || !crypto_ok || !stats_ok || !(bkt is .Heavy) || nbnc != 1 || !lang_ok || !async_ok || !spring_ok || !html_ok || !url_ok || !net_ok || !ab_ok || !ui_ok {
+        if !key_ok || err_line.is_empty() || !strict_ok || !crypto_ok || !stats_ok || !(bkt is .Heavy) || nbnc != 1 || !lang_ok || !async_ok || !spring_ok || !html_ok || !url_ok || !net_ok || !ab_ok || !proxy_ok || !mw_ok || !py_ok || !th_ok || !ui_ok {
             return 1u8
         }
         bio.write_stdout("consumer", ver)
@@ -155,10 +164,10 @@ pub fn main() -> u8 {
 EOF
 
 cat > "$CONSUMER/consumer_tests.blood" <<'EOF'
-/// Integration tests exercising all 19 .Git-imported bloodykit libraries.
+/// Integration tests exercising all 23 .Git-imported bloodykit libraries.
 namespace consumer
 
-test "external .Git imports work across all 19 bloodykit libraries" {
+test "external .Git imports work across all 23 bloodykit libraries" {
     assert bcore.cpu_arch_name(.Some(.X86_64)) == "x86_64"
     assert bcore.cpu_arch_name(.Some(.Aarch64)) == "aarch64"
     assert bcore.cpu_arch_name(.None) == "unknown"
@@ -230,6 +239,23 @@ test "external .Git imports work across all 19 bloodykit libraries" {
 
     assert badblock.match_domain("sub.doubleclick.net", "doubleclick.net")
     assert badblock.compile("||ads.example.org^\n") is .Ok(_)
+
+    assert bproxy.parse_proxy_url("socks5h://127.0.0.1:1080") is .Ok(_)
+    assert bproxy.should_bypass_proxy(".example.org", "sub.example.org", .None)
+    assert !bproxy.should_bypass_proxy("0.2.1", "192.0.2.1", .None)
+
+    assert bhttp_mw.accepts_gzip("br, gzip")
+    assert bhttp_mw.sanitize_upload_filename("a/b\\c.txt") == "c.txt"
+    let cors_p = bhttp_mw.CorsPolicy.restrictive(["https://example.org"])
+    assert bhttp_mw.policy_allows_origin(cors_p, "https://example.org")
+
+    assert bpinyin.to_pinyin("星际穿越") == "xing ji chuan yue"
+    assert bpinyin.matches_pinyin_query("星际穿越", "xjcy")
+
+    let rgba: [u8; 4] = [0x60u8, 0x90u8, 0xC0u8, 0xFFu8]
+    let th_bytes = bthumbhash.rgba_to_thumb_hash(1u32, 1u32, rgba[..])?
+    assert th_bytes.len() == 5
+    assert bthumbhash.thumb_hash_to_rgba(th_bytes.view_of()) is .Ok(_)
 
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/r/src")?
@@ -320,7 +346,7 @@ echo "test-git-libs: repo=$REPO rev=$REV"
 (
     cd "$CONSUMER"
     BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/consumer" blood pkg lock
-    for dep in bcore bjson bcrypto bstats bsched bseed bio blex bwalk basync bmotion bhtml burl bnet badblock btest bui_tokens bui_motion bui_fx; do
+    for dep in bcore bjson bcrypto bstats bsched bseed bio blex bwalk basync bmotion bhtml burl bnet badblock bproxy bhttp_mw bpinyin bthumbhash btest bui_tokens bui_motion bui_fx; do
         if ! grep -Fq "name: \"$dep\"" package.lock; then
             echo "FAIL [test-git-libs]: package.lock missing locked dep '$dep'" >&2
             exit 1
@@ -516,4 +542,48 @@ EOF
     BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bnet-only" blood check
 )
 
-echo "test-git-libs: PASS (19/19 .Git deps + standalone bio, bstats, bui_motion & bnet transitive lock, check, lint=0, and test)"
+# Verify standalone transitive resolution when importing only bproxy via .Git (locks burl)
+BPROXY_ONLY="$TMP_WORK/bproxy-only"
+mkdir -p "$BPROXY_ONLY"
+
+cat > "$BPROXY_ONLY/package.blood" <<EOF
+/// Transitive .Git consumer importing only bproxy (must lock burl automatically).
+Package {
+    name: "bproxy_only"
+    src: "."
+    entry: "bproxy_only.main"
+    caps: []
+    deps: [
+        Dep { name: "bproxy", source: .Git { url: "file://${REPO}", rev: "${REV}", path: "libs/bproxy" }, caps: [] }
+    ]
+}
+EOF
+
+cat > "$BPROXY_ONLY/main.blood" <<'EOF'
+/// Verifies bproxy works standalone via .Git without an explicit burl dep.
+namespace bproxy_only
+
+/// Parses a SOCKS5h proxy URL using only a direct bproxy .Git dependency.
+pub fn main() -> u8 {
+    if bproxy.parse_proxy_url("socks5h://127.0.0.1:1080") is .Ok(_) &&
+        !bproxy.should_bypass_proxy("0.2.1", "192.0.2.1", .None) {
+        0u8
+    } else {
+        1u8
+    }
+}
+EOF
+
+(
+    cd "$BPROXY_ONLY"
+    BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bproxy-only" blood pkg lock
+    for dep in bproxy burl; do
+        if ! grep -Fq "name: \"$dep\"" package.lock; then
+            echo "FAIL [test-git-libs]: bproxy-only package.lock missing transitive dep '$dep'" >&2
+            exit 1
+        fi
+    done
+    BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_DB="$TMP_DB/bproxy-only" blood check
+)
+
+echo "test-git-libs: PASS (23/23 .Git deps + standalone bio, bstats, bui_motion, bnet, & bproxy transitive lock, check, lint=0, and test)"
