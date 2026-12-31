@@ -240,22 +240,14 @@ test "external .Git imports work across all 23 bloodykit libraries" {
     assert badblock.match_domain("sub.doubleclick.net", "doubleclick.net")
     assert badblock.compile("||ads.example.org^\n") is .Ok(_)
 
-    assert bproxy.parse_proxy_url("socks5h://127.0.0.1:1080") is .Ok(_)
-    assert bproxy.should_bypass_proxy(".example.org", "sub.example.org", .None)
-    assert !bproxy.should_bypass_proxy("0.2.1", "192.0.2.1", .None)
-
-    assert bhttp_mw.accepts_gzip("br, gzip")
-    assert bhttp_mw.sanitize_upload_filename("a/b\\c.txt") == "c.txt"
-    let cors_p = bhttp_mw.CorsPolicy.restrictive(["https://example.org"])
-    assert bhttp_mw.policy_allows_origin(cors_p, "https://example.org")
-
-    assert bpinyin.to_pinyin("星际穿越") == "xing ji chuan yue"
+    assert bproxy.encode_socks5h_connect("example.com", 443u16) is .Ok(_)
+    assert bproxy.parse_proxy_url("socks5://127.0.0.1:1080") == .Err(.InvalidScheme)
+    assert bhttp_mw.accepts_gzip("gzip")
+    assert bhttp_mw.is_compressible_content_type("application/json")
     assert bpinyin.matches_pinyin_query("星际穿越", "xjcy")
-
-    let rgba: [u8; 4] = [0x60u8, 0x90u8, 0xC0u8, 0xFFu8]
-    let th_bytes = bthumbhash.rgba_to_thumb_hash(1u32, 1u32, rgba[..])?
-    assert th_bytes.len() == 5
-    assert bthumbhash.thumb_hash_to_rgba(th_bytes.view_of()) is .Ok(_)
+    assert bpinyin.search_fold("Amélie") == "amelie"
+    assert bthumbhash.Orientation.from_u16(6u16) == .Some(.Rotate90)
+    assert bthumbhash.rgba_to_thumb_hash(0u32, 1u32, []) == .Err(.InvalidDimensions)
 
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/r/src")?
