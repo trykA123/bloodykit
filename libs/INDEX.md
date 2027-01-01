@@ -1,10 +1,10 @@
 # Backend Shared Blood Libraries (`libs/`)
 
-Catalog of the 22 pure-Blood (`v0.0.28`), zero-FFI, capability-confined backend libraries in `bloodykit`.
+Catalog of the 22 pure-Blood (`v0.0.30`), zero-FFI, capability-confined backend libraries in `bloodykit`.
 
 Companion documents:
 - UI, motion, and FX libraries: [`../libs-ui/INDEX.md`](../libs-ui/INDEX.md)
-- Blood `0.0.28` polyfill graduation registry: [`POLYFILLS.md`](POLYFILLS.md)
+- Blood `0.0.30` polyfill graduation registry: [`POLYFILLS.md`](POLYFILLS.md)
 
 ## Catalog
 
@@ -33,9 +33,9 @@ Companion documents:
 | **`bbpe`** (`libs/bbpe`) | `[]` | `BpeError`, `SpecialToken`, `ByteRange`, `PretokKind`, `ChatRole`, `ChatMessage`, `crc32c`, `gpt2_byte_to_cp`, `UCLS_*`, `unicode_qwen2_class`, `pretokenize_ranges`, `format_chatml`, `format_llama3_chat`, `format_arix_chat`, `ARIX_*`, `BBPE_MAX_VOCAB_SIZE`, `ArixBpe` (`from_bytes`, `special_id`, `special_count`, `encode`, `encode_with_specials`, `decode`, `decode_with_specials`), `ByteBpeOptions`, `ByteBpe` (`from_vocab_merges`, `token_id`, `special_count`, `encode`, `encode_bytes`, `encode_with_specials`, `decode_bytes`, `decode`) | `Dep { name: "bbpe", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.4.0", path: "libs/bbpe" }, caps: [] }` | Pure byte-level BPE tokenizers (GPT-2/Qwen2/LLaMA-3 pre-tokenizers, `ARXBPE01`/`ARXBPE02` binary format with CRC32C, special tokens, and ChatML/LLaMA-3/ARIX chat-template helpers). |
 | **`btest`** (`libs/btest`) | `[]` | `test_sip_key`, `secure_map_deterministic<K, V>`, `secure_map_deterministic_with_capacity<K, V>`, `FailingRandom`, `TtyStdio`, `CliOutcome`, `is_help_ok`, `is_usage_error`, `is_runtime_error` | `test_deps: [ Dep { name: "btest", source: .Git { url: "https://github.com/trykA123/bloodykit.git", tag: "v0.4.0", path: "libs/btest" }, caps: [] } ]` | Unit tests verifying fail-closed `std.sys.Random`, interactive TTY stdin rejection, deterministic `SecureMap` keys, and CLI exit-code contracts (0 bytes in release binaries). |
 
-## `.Git` Publishability Rules (Blood `0.0.28`)
+## `.Git` Publishability Rules (Blood `0.0.30`)
 
-1. **No ambient OS probes:** Never call `std.os.host_arch_raw()` or `std.os.host_cpu()` inside any library package (Blood `v0.0.28` rejects ambient probes in external `.Git` dependencies at `service_wiring`). Accept host values explicitly as parameters.
+1. **No ambient OS probes:** Never call `std.os.host_arch_raw()` or `std.os.host_cpu()` inside any library package (Blood `v0.0.30` rejects ambient probes in external `.Git` dependencies at `service_wiring`). Accept host values explicitly as parameters.
 2. **Bare sibling `Dep` names:** Never declare relative `source: .Path { path: "../..." }` inside `libs/*/package.blood`. Use bare sibling names (`Dep { name: "bcore", caps: [] }`, `Dep { name: "bcrypto", caps: [] }`, `Dep { name: "bhtml", caps: [] }`, `Dep { name: "burl", caps: [] }`) so both workspace builds and transitive `.Git` consumers lock cleanly.
 3. **`btest` is strictly `test_deps`-only:** Never declare `btest` under production `deps`.
 

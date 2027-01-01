@@ -348,7 +348,7 @@ run_cap_proof() {
     expect_deny_cap="$4"
     pdir="$TMP_ROOT/$name"
     mkdir -p "$pdir/.git" "$pdir/pkg"
-    printf 'Workspace {\n    toolchain: "0.0.28"\n    members: ["pkg"]\n    grants: []\n}\n' > "$pdir/workspace.blood"
+    printf 'Workspace {\n    toolchain: "0.0.30"\n    members: ["pkg"]\n    grants: []\n}\n' > "$pdir/workspace.blood"
     printf 'Package {\n    name: "%s"\n    src: "."\n    entry: "%s.main"\n    caps: %s\n}\n' "$name" "$name" "$caps_list" > "$pdir/pkg/package.blood"
     printf 'namespace %s\npub fn main() -> u8 {\n    %s\n}\n' "$name" "$provide_body" > "$pdir/pkg/main.blood"
     set +e

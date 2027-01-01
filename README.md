@@ -7,34 +7,34 @@
 </picture>
 
 **Capability-confined pure-Blood libraries for CLIs, systems & UI.**<br>
-19 zero-FFI libraries (16 backend packages + 3 zero-GPU UI/motion/FX packages) and tracked `0.0.28` polyfills written in **100% pure [Blood](https://blood-lang.org)** (`v0.4.0`).
+19 zero-FFI libraries (16 backend packages + 3 zero-GPU UI/motion/FX packages) and tracked `0.0.30` polyfills written in **100% pure [Blood](https://blood-lang.org)** (`v0.4.0`).
 
 <p>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-18181b?style=flat-square"></a>
-  <a href="https://blood-lang.org"><img alt="Blood v0.0.28" src="https://img.shields.io/badge/blood-v0.0.28-dc2626?style=flat-square"></a>
+  <a href="https://blood-lang.org"><img alt="Blood v0.0.30" src="https://img.shields.io/badge/blood-v0.0.30-dc2626?style=flat-square"></a>
   <img alt="100% pure Blood" src="https://img.shields.io/badge/100%25-pure_Blood-dc2626?style=flat-square">
   <img alt="19 packages" src="https://img.shields.io/badge/packages-19-18181b?style=flat-square">
   <img alt="0 FFI" src="https://img.shields.io/badge/FFI-0-18181b?style=flat-square">
   <img alt="0 .Net / .Process" src="https://img.shields.io/badge/caps-0_.Net_%2F_.Process-18181b?style=flat-square">
 </p>
 
-[Get started](#get-started) · [Why bloodykit](#why-bloodykit) · [Architecture](#architecture) · [Libraries](#libraries) · [Benchmarks](#benchmarks) · [Recipes](#recipes) · [Capabilities](#capability-confinement) · [Polyfills](#blood-0028-polyfill-graduation-track) · [Who uses it](#who-uses-bloodykit)
+[Get started](#get-started) · [Why bloodykit](#why-bloodykit) · [Architecture](#architecture) · [Libraries](#libraries) · [Benchmarks](#benchmarks) · [Recipes](#recipes) · [Capabilities](#capability-confinement) · [Polyfills](#blood-0030-polyfill-graduation-track) · [Who uses it](#who-uses-bloodykit)
 
 </div>
 
 ---
 
 > [!NOTE]
-> Targets Blood `v0.0.28` (pre-alpha). All **19 workspace packages** (16 backend libraries under `libs/*` plus 3 zero-GPU UI, motion, and FX libraries under `libs-ui/*`) contain zero C/FFI source files or blocks, zero `.Net`, `.Process`, or `.Clock` capabilities, and zero ambient OS probes. Licensed under [MIT](LICENSE). Powers the 24 native pure-Blood CLIs in [`trykA123/busyblood`](https://github.com/trykA123/busyblood).
+> Targets Blood `v0.0.30` (pre-alpha). All **19 workspace packages** (16 backend libraries under `libs/*` plus 3 zero-GPU UI, motion, and FX libraries under `libs-ui/*`) contain zero C/FFI source files or blocks, zero `.Net`, `.Process`, or `.Clock` capabilities, and zero ambient OS probes. Licensed under [MIT](LICENSE). Powers the 24 native pure-Blood CLIs in [`trykA123/busyblood`](https://github.com/trykA123/busyblood).
 
 ## Why bloodykit?
 
-Building production CLIs, static analyzers, schedulers, and UIs on pre-alpha Blood `v0.0.28` hits the same sharp edges across every repository: ad-hoc flag parsing, broken-pipe stdout errors, 0-byte Linux `/proc/*` mmap traps, symlink traversal escapes, HashDoS-prone maps, ambient `.Git` probe rejections, GPU-coupled color math, and missing stdlib shims.
+Building production CLIs, static analyzers, schedulers, and UIs on pre-alpha Blood `v0.0.30` hits the same sharp edges across every repository: ad-hoc flag parsing, broken-pipe stdout errors, 0-byte Linux `/proc/*` mmap traps, symlink traversal escapes, HashDoS-prone maps, ambient `.Git` probe rejections, GPU-coupled color math, and missing stdlib shims.
 
 `bloodykit` solves each problem once in small, audited, capability-confined pure-Blood packages that lock cleanly as external `.Git` dependencies with minimal `caps`:
 
 ```text
-Blood 0.0.28 engineering pain point            bloodykit solution (100% pure Blood)
+Blood 0.0.30 engineering pain point            bloodykit solution (100% pure Blood)
 --------------------------------------------------------------------------------------------------
 Ad-hoc CLI flags, --version & output caps      bcore       -> ArgCursor, OutputBudget, cap_utf8
 Lossy-UTF-8 bytes, dup JSON keys & floats      bjson       -> PrettyJson, strict RFC 8259, canonical emitter
@@ -88,7 +88,7 @@ flowchart LR
 
     subgraph Consumers["External .Git Consumers"]
         busy["trykA123/busyblood (24 native CLIs)"]
-        apps["Blood 0.0.28 CLIs, Analyzers, TUI & GUI"]
+        apps["Blood 0.0.30 CLIs, Analyzers, TUI & GUI"]
     end
 
     bcore --> wall
@@ -106,7 +106,7 @@ flowchart LR
 
 ## Get started
 
-Requires [Blood `v0.0.28`](https://blood-lang.org) (plus `bun` for the verification scripts):
+Requires [Blood `v0.0.30`](https://blood-lang.org) (plus `bun` for the verification scripts):
 
 ```sh
 git clone https://github.com/trykA123/bloodykit.git && cd bloodykit
@@ -147,7 +147,7 @@ Sibling dependencies (`bio` -> `bcore`, `bjson`; `bsched` -> `bcore`; `bstats` -
 
 ## Recipes
 
-Every snippet below is compile-checked against Blood `v0.0.28` (`bloodykit v0.4.0`) with zero lint findings.
+Every snippet below is compile-checked against Blood `v0.0.30` (`bloodykit v0.4.0`) with zero lint findings.
 
 ### 1. Uniform CLI + Structured JSON + Bounded I/O (`bcore`, `bjson`, `bio`)
 
@@ -342,24 +342,24 @@ Every manifest in `bloodykit` declares its exact compile-time capability ceiling
 
 </details>
 
-## Blood 0.0.28 polyfill graduation track
+## Blood 0.0.30 polyfill graduation track
 
-Where Blood `v0.0.28` `std` or official `pkg/*` does not yet provide a primitive (borrowed slice `.contains`, method-syntax ASCII lowering, bounded fnmatch globs, capability-scoped `DirHandle`/`openat2` walking, lossy-UTF-8 JSON byte quoting, Linux procfs telemetry, `.Git`-safe compile-time target arch, or zero-GPU `FrameClock`/sRGB helpers), `bloodykit` provides a focused pure-Blood shim annotated directly above its definition:
+Where Blood `v0.0.30` `std` or official `pkg/*` does not yet provide a primitive (borrowed slice `.contains`, method-syntax ASCII lowering, bounded fnmatch globs, capability-scoped `DirHandle`/`openat2` walking, lossy-UTF-8 JSON byte quoting, Linux procfs telemetry, `.Git`-safe compile-time target arch, or zero-GPU `FrameClock`/sRGB helpers), `bloodykit` provides a focused pure-Blood shim annotated directly above its definition:
 
 ```blood
-// blood-polyfill(0.0.28): <missing feature> -> retire when <upstream std/pkg feature> lands
+// blood-polyfill(0.0.30): <missing feature> -> retire when <upstream std/pkg feature> lands
 ```
 
-All active shims, their `0.0.28` gaps, upstream graduation targets, and compiler-upgrade retirement checklists are tracked in [`libs/POLYFILLS.md`](libs/POLYFILLS.md). As Blood advances from `0.0.29+` toward `1.0`, every shim can be swept, simplified, or retired cleanly in favor of upstream `std`/`pkg` APIs.
+All active shims, their `0.0.30` gaps, upstream graduation targets, and compiler-upgrade retirement checklists are tracked in [`libs/POLYFILLS.md`](libs/POLYFILLS.md). As Blood advances from `0.0.31+` toward `1.0`, every shim can be swept, simplified, or retired cleanly in favor of upstream `std`/`pkg` APIs.
 
 ## Who uses bloodykit?
 
 - **[`trykA123/busyblood`](https://github.com/trykA123/busyblood)** - The BusyBox of native CLIs for AI agents (`24` standalone pure-Blood binaries). Uses `bcore`, `bjson`, `bsched`, `bseed`, `bio`, `blex`, `bwalk`, and `btest` across its entire tool fleet.
-- **Blood `v0.0.28` CLI, static-gate, scheduler, and UI consumers** - Any standalone package needing capability-confined `.Git` dependencies with zero FFI and zero GPU leakage into headless builds.
+- **Blood `v0.0.30` CLI, static-gate, scheduler, and UI consumers** - Any standalone package needing capability-confined `.Git` dependencies with zero FFI and zero GPU leakage into headless builds.
 
 ## Limitations
 
-- **Blood `v0.0.28` pre-alpha target:** Blood standard library and package manifest APIs have no backwards-compatibility guarantee prior to `1.0`.
+- **Blood `v0.0.30` pre-alpha target:** Blood standard library and package manifest APIs have no backwards-compatibility guarantee prior to `1.0`.
 - **Linux procfs format in `bsched`:** `parse_psi_memory`, `parse_psi_cpu`, `parse_meminfo`, and `parse_cpu_online` target Linux `/proc` and `/sys` text formats (the parsers themselves are pure `caps: []` string parsers and test cleanly on any host).
 
 ## License
